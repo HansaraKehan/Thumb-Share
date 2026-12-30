@@ -5,17 +5,18 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.text.TextUtils;
-import android.transition.AutoTransition;
-import android.transition.TransitionManager;
+import android.animation.ValueAnimator;
+import android.view.animation.DecelerateInterpolator;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.DragEvent;
@@ -37,11 +38,10 @@ import android.widget.Toast;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 public class ChooserActivity extends Activity {
     private Prefs prefs;
@@ -51,8 +51,10 @@ public class ChooserActivity extends Activity {
     private boolean isExpanded = false;
     private int waFilterMode;
     private int touchSlop;
-    private ExecutorService executor;
     private Handler mainHandler;
+    private volatile boolean destroyed = false;
+    private final Map<String, ImageView> iconViews = new HashMap<>();
+    private final Map<String, TextView> labelViews = new HashMap<>();
 
     private FrameLayout rootLayout;
     private DraggableSheetLayout sheet;
@@ -64,6 +66,7 @@ public class ChooserActivity extends Activity {
 
     // Share mode: vertical 3-row grid that pulls up from ANYWHERE on the sheet to stick to top
     private ScrollView gridScrollView;
+    private ValueAnimator heightAnimator;
     private GridLayout appGrid;
 
     // Open With mode: non-expanding horizontal paged sets
@@ -152,10 +155,11 @@ public class ChooserActivity extends Activity {
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_MOVE:
                     float dy = ev.getRawY() - downY;
-                    if (isShareMode && !isExpanded) {
-                        setTranslationY(Math.max(-UiHelper.dp(ChooserActivity.this, 80), dy));
+                    // Only translate downward for dismiss/collapse feedback; upward drag triggers smooth height animation
+                    if (dy > 0f) {
+                        setTranslationY(dy * 0.65f);
                     } else {
-                        setTranslationY(Math.max(0f, dy));
+                        setTranslationY(0f);
                     }
                     return true;
 
@@ -231,11 +235,14 @@ public class ChooserActivity extends Activity {
             }
         }
 
-        executor = Executors.newSingleThreadExecutor();
         mainHandler = new Handler(Looper.getMainLooper());
 
+        // Resolve app list synchronously from fast cache (<20ms) so apps render on Frame 1 alongside WhatsApp
+        currentTargets = IntentForwarder.resolveTargetsFast(this, incomingIntent, isShareMode, false);
+
         buildUi();
-        loadTargetsAsync();
+        renderTargets();
+        loadMissingIconsAsync();
     }
 
     private void buildUi() {
@@ -545,56 +552,47 @@ public class ChooserActivity extends Activity {
     }
 
     private void setExpanded(boolean expanded) {
-        if (!isShareMode) return;
+        if (!isShareMode || gridScrollView == null) return;
         if (this.isExpanded == expanded) return;
         this.isExpanded = expanded;
-        AutoTransition transition = new AutoTransition();
-        transition.setDuration(180);
-        TransitionManager.beginDelayedTransition(rootLayout, transition);
-        applySheetState(true);
+
+        if (heightAnimator != null) {
+            heightAnimator.cancel();
+        }
+        sheet.animate().cancel();
+        sheet.setTranslationY(0f);
+
+        int startH = gridScrollView.getHeight();
+        if (startH <= 0) startH = computeCollapsedGridHeightPx();
+        int targetH = expanded ? computeExpandedGridHeightPx() : computeCollapsedGridHeightPx();
+
+        // Update sheet width/margins smoothly without changing Gravity.BOTTOM (prevents translucent-window flicker)
+        applySheetContainerParams();
+        gridScrollView.setVerticalScrollBarEnabled(expanded);
+        if (!expanded) {
+            gridScrollView.scrollTo(0, 0);
+        }
+
+        heightAnimator = ValueAnimator.ofInt(startH, targetH);
+        heightAnimator.setDuration(190);
+        heightAnimator.setInterpolator(new DecelerateInterpolator());
+        heightAnimator.addUpdateListener(anim -> {
+            int val = (Integer) anim.getAnimatedValue();
+            ViewGroup.LayoutParams lp = gridScrollView.getLayoutParams();
+            if (lp != null && lp.height != val) {
+                lp.height = val;
+                gridScrollView.setLayoutParams(lp);
+            }
+        });
+        heightAnimator.start();
     }
 
     private void applySheetState(boolean updateGridHeight) {
-        DisplayMetrics dm = getResources().getDisplayMetrics();
-        int screenW = dm.widthPixels;
-        int align = prefs.getThumbAlignment();
-
-        if (isShareMode && isExpanded) {
-            FrameLayout.LayoutParams fullLp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-            fullLp.setMargins(0, UiHelper.dp(this, 4), 0, 0);
-            fullLp.gravity = Gravity.TOP;
-            sheet.setLayoutParams(fullLp);
-            sheet.setBackground(UiHelper.sheetBg(this, UiHelper.BG_SURFACE, 14));
-
-            if (gridScrollView != null) {
-                gridScrollView.setLayoutParams(new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-                gridScrollView.setVerticalScrollBarEnabled(true);
-            }
-        } else {
-            int sheetWidth = (align == Prefs.ALIGN_FULL)
-                    ? ViewGroup.LayoutParams.MATCH_PARENT
-                    : (int) (screenW * 0.84f);
-            FrameLayout.LayoutParams colLp = new FrameLayout.LayoutParams(
-                    sheetWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
-            int sideMargin = UiHelper.dp(this, 8);
-            int bottomMargin = UiHelper.dp(this, Math.max(8, prefs.getBottomOffsetDp()));
-            colLp.setMargins(sideMargin, UiHelper.dp(this, 24), sideMargin, bottomMargin);
-
-            if (align == Prefs.ALIGN_RIGHT_THUMB) {
-                colLp.gravity = Gravity.BOTTOM | Gravity.END;
-            } else if (align == Prefs.ALIGN_LEFT_THUMB) {
-                colLp.gravity = Gravity.BOTTOM | Gravity.START;
-            } else {
-                colLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-            }
-            sheet.setLayoutParams(colLp);
-            sheet.setBackground(UiHelper.sheetBg(this, UiHelper.BG_SURFACE, 22));
-
-            if (gridScrollView != null) {
+        applySheetContainerParams();
+        if (gridScrollView != null) {
+            gridScrollView.setVerticalScrollBarEnabled(isExpanded);
+            if (!isExpanded) {
                 gridScrollView.scrollTo(0, 0);
-                gridScrollView.setVerticalScrollBarEnabled(false);
                 if (updateGridHeight) {
                     applyCollapsedRowHeight();
                 }
@@ -602,17 +600,36 @@ public class ChooserActivity extends Activity {
         }
     }
 
-    private void applyCollapsedRowHeight() {
-        if (!isShareMode || isExpanded || gridScrollView == null) return;
+    private void applySheetContainerParams() {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int screenW = dm.widthPixels;
+        int align = prefs.getThumbAlignment();
+
+        boolean fullWidth = (isShareMode && isExpanded) || (align == Prefs.ALIGN_FULL);
+        int sheetWidth = fullWidth ? ViewGroup.LayoutParams.MATCH_PARENT : (int) (screenW * 0.84f);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                sheetWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
+        int sideMargin = (isShareMode && isExpanded) ? 0 : UiHelper.dp(this, 8);
+        int bottomMargin = (isShareMode && isExpanded) ? 0 : UiHelper.dp(this, Math.max(8, prefs.getBottomOffsetDp()));
+        lp.setMargins(sideMargin, UiHelper.dp(this, 8), sideMargin, bottomMargin);
+
+        if (fullWidth) {
+            lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        } else if (align == Prefs.ALIGN_RIGHT_THUMB) {
+            lp.gravity = Gravity.BOTTOM | Gravity.END;
+        } else {
+            lp.gravity = Gravity.BOTTOM | Gravity.START;
+        }
+        sheet.setLayoutParams(lp);
+        sheet.setBackground(UiHelper.sheetBg(this, UiHelper.BG_SURFACE, (isShareMode && isExpanded) ? 16 : 22));
+    }
+
+    private int computeCollapsedGridHeightPx() {
         int cols = Math.max(1, prefs.getGridColumns());
         int totalRows = (currentTargets.size() + cols - 1) / cols;
         int maxRows = prefs.getCollapsedRows();
-
-        if (totalRows <= 0) {
-            gridScrollView.setLayoutParams(new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            return;
-        }
+        if (totalRows <= 0) return UiHelper.dp(this, 80);
 
         int visibleRows = Math.min(totalRows, maxRows);
         int estRowHeight = estimateSingleRowHeightPx();
@@ -620,13 +637,36 @@ public class ChooserActivity extends Activity {
             estRowHeight = appGrid.getChildAt(0).getHeight();
         }
 
-        int targetH = estRowHeight * visibleRows;
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        int maxAllowed = (int) (dm.heightPixels * 0.52f);
-        targetH = Math.min(targetH, maxAllowed);
+        int maxAllowed = (int) (dm.heightPixels * 0.50f);
+        return Math.min(estRowHeight * visibleRows, maxAllowed);
+    }
 
-        gridScrollView.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, targetH));
+    private int computeExpandedGridHeightPx() {
+        int rootH = rootLayout != null && rootLayout.getHeight() > 0
+                ? rootLayout.getHeight()
+                : getResources().getDisplayMetrics().heightPixels;
+        int sheetNonGridH = 0;
+        if (sheet != null && gridScrollView != null && sheet.getHeight() > 0) {
+            sheetNonGridH = Math.max(0, sheet.getHeight() - gridScrollView.getHeight());
+        } else {
+            sheetNonGridH = UiHelper.dp(this, waContainer != null ? 190 : 90);
+        }
+        int topSafe = UiHelper.dp(this, 24);
+        return Math.max(computeCollapsedGridHeightPx(), rootH - sheetNonGridH - topSafe);
+    }
+
+    private void applyCollapsedRowHeight() {
+        if (!isShareMode || isExpanded || gridScrollView == null) return;
+        int targetH = computeCollapsedGridHeightPx();
+        ViewGroup.LayoutParams lp = gridScrollView.getLayoutParams();
+        if (lp == null) {
+            gridScrollView.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, targetH));
+        } else if (lp.height != targetH) {
+            lp.height = targetH;
+            gridScrollView.setLayoutParams(lp);
+        }
     }
 
     private int estimateSingleRowHeightPx() {
@@ -797,7 +837,7 @@ public class ChooserActivity extends Activity {
 
         File avatarFile = new File(new File(getCacheDir(), "wa_avatars"),
                 WaNotificationListener.avatarFileName(c.getJid(), c.useBusiness));
-        Bitmap bmp = avatarFile.exists() ? BitmapFactory.decodeFile(avatarFile.getAbsolutePath()) : null;
+        Bitmap bmp = AppIconCache.getWaAvatarCached(avatarFile);
         if (bmp != null) {
             FrameLayout ring = new FrameLayout(this);
             ring.setBackground(UiHelper.circle(fillColor, ringColor, 2, this));
@@ -902,10 +942,7 @@ public class ChooserActivity extends Activity {
         int fillColor = isBusiness ? UiHelper.WA_BIZ_BG : UiHelper.WA_GREEN_BG;
         String pkg = isBusiness ? IntentForwarder.PKG_WHATSAPP_BUSINESS : IntentForwarder.PKG_WHATSAPP;
 
-        android.graphics.drawable.Drawable appIcon = null;
-        try {
-            appIcon = getPackageManager().getApplicationIcon(pkg);
-        } catch (Exception ignored) {}
+        Drawable appIcon = AppIconCache.getAppIconCached(this, pkg);
 
         if (appIcon != null) {
             ImageView iv = new ImageView(this);
@@ -1013,17 +1050,81 @@ public class ChooserActivity extends Activity {
     }
 
     private void loadTargetsAsync() {
-        executor.execute(() -> {
-            List<TargetApp> targets = IntentForwarder.resolveTargets(this, incomingIntent, isShareMode, false);
+        currentTargets = IntentForwarder.resolveTargetsFast(this, incomingIntent, isShareMode, false);
+        renderTargets();
+        loadMissingIconsAsync();
+    }
+
+    /**
+     * Loads any uncached icons/labels in parallel on a 4-thread pool,
+     * prioritizing the visible collapsed rows / first page first.
+     */
+    private void loadMissingIconsAsync() {
+        if (currentTargets == null || currentTargets.isEmpty()) return;
+        final List<TargetApp> snapshot = new ArrayList<>(currentTargets);
+        final int visibleFirst = Math.min(snapshot.size(),
+                Math.max(1, prefs.getGridColumns()) * Math.max(1, prefs.getCollapsedRows()));
+        final PackageManager pm = getPackageManager();
+
+        // Priority 1: visible first 3 rows / first page
+        for (int i = 0; i < visibleFirst; i++) {
+            scheduleTargetLoad(snapshot.get(i), pm);
+        }
+        // Priority 2: remaining off-screen apps (ready before user expands)
+        for (int i = visibleFirst; i < snapshot.size(); i++) {
+            scheduleTargetLoad(snapshot.get(i), pm);
+        }
+    }
+
+    private void scheduleTargetLoad(final TargetApp app, final PackageManager pm) {
+        if (app.icon != null && !app.labelNeedsResolve) return;
+        final String key = app.getKey();
+        AppIconCache.getPool().execute(() -> {
+            if (destroyed) return;
+            Drawable loadedIcon = app.icon;
+            if (loadedIcon == null) {
+                loadedIcon = AppIconCache.loadIconBlocking(ChooserActivity.this, key, app.resolveInfo, pm);
+            }
+            String resolvedLabel = null;
+            if (app.labelNeedsResolve && app.resolveInfo != null) {
+                try {
+                    CharSequence lbl = app.resolveInfo.loadLabel(pm);
+                    if (lbl != null && lbl.length() > 0) {
+                        resolvedLabel = lbl.toString();
+                        AppIconCache.putLabel(ChooserActivity.this, key, resolvedLabel);
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            final Drawable finalIcon = loadedIcon;
+            final String finalLabel = resolvedLabel;
+            if (finalIcon == null && finalLabel == null) return;
+
             mainHandler.post(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                currentTargets = targets;
-                renderTargets();
+                if (destroyed || isFinishing() || isDestroyed()) return;
+                if (finalIcon != null) {
+                    app.icon = finalIcon;
+                    ImageView iv = iconViews.get(key);
+                    if (iv != null) {
+                        iv.setBackground(null);
+                        iv.setImageDrawable(finalIcon);
+                    }
+                }
+                if (finalLabel != null) {
+                    app.label = finalLabel;
+                    app.labelNeedsResolve = false;
+                    TextView tv = labelViews.get(key);
+                    if (tv != null) {
+                        tv.setText(finalLabel);
+                    }
+                }
             });
         });
     }
 
     private void renderTargets() {
+        iconViews.clear();
+        labelViews.clear();
         if (currentTargets.isEmpty()) {
             statusLabel.setText("No matching apps found");
             statusLabel.setVisibility(View.VISIBLE);
@@ -1119,8 +1220,13 @@ public class ChooserActivity extends Activity {
                 iconPx + UiHelper.dp(this, 6), iconPx + UiHelper.dp(this, 6)));
 
         ImageView iv = new ImageView(this);
-        iv.setImageDrawable(app.icon);
+        if (app.icon != null) {
+            iv.setImageDrawable(app.icon);
+        } else {
+            iv.setBackground(UiHelper.circle(UiHelper.BG_ELEVATED, UiHelper.BORDER_SUBTLE, 1, this));
+        }
         iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iconViews.put(app.getKey(), iv);
         FrameLayout.LayoutParams ivLp = new FrameLayout.LayoutParams(iconPx, iconPx);
         ivLp.gravity = Gravity.CENTER;
         iv.setLayoutParams(ivLp);
@@ -1140,6 +1246,9 @@ public class ChooserActivity extends Activity {
         if (showLabels) {
             TextView tv = new TextView(this);
             tv.setText(app.label);
+            if (app.labelNeedsResolve) {
+                labelViews.put(app.getKey(), tv);
+            }
             tv.setTextColor(UiHelper.TEXT_PRIMARY);
             tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
             tv.setMaxLines(1);
@@ -1232,9 +1341,10 @@ public class ChooserActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        destroyed = true;
         super.onDestroy();
-        if (executor != null) {
-            executor.shutdownNow();
-        }
+        if (heightAnimator != null) heightAnimator.cancel();
+        iconViews.clear();
+        labelViews.clear();
     }
 }

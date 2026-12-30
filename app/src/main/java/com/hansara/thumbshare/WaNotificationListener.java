@@ -18,6 +18,7 @@ public class WaNotificationListener extends NotificationListenerService {
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
+        AppIconCache.prewarmShareCache(getApplicationContext());
         try {
             StatusBarNotification[] active = getActiveNotifications();
             if (active != null) {
@@ -95,6 +96,7 @@ public class WaNotificationListener extends NotificationListenerService {
             try (FileOutputStream fos = new FileOutputStream(out)) {
                 bmp.compress(Bitmap.CompressFormat.PNG, 85, fos);
             }
+            AppIconCache.invalidateWaAvatar(out);
             bmp.recycle();
         } catch (Exception ignored) {
         }

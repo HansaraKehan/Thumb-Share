@@ -32,6 +32,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = new Prefs(this);
+        AppIconCache.prewarmShareCache(this);
         buildUi();
     }
 
@@ -65,6 +66,63 @@ public class MainActivity extends Activity {
             startActivity(details);
         } catch (Exception e) {
             Toast.makeText(this, "Open Android Settings > Apps > ThumbShare > Set as default", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private static class FileTypeSpec {
+        final String label;
+        final String mime;
+        FileTypeSpec(String label, String mime) {
+            this.label = label;
+            this.mime = mime;
+        }
+    }
+
+    private static final FileTypeSpec[] OPEN_FILE_TYPES = new FileTypeSpec[]{
+            new FileTypeSpec("PDF", "application/pdf"),
+            new FileTypeSpec("Images", "image/jpeg"),
+            new FileTypeSpec("Videos", "video/mp4"),
+            new FileTypeSpec("Audio", "audio/mpeg"),
+            new FileTypeSpec("Text", "text/plain"),
+            new FileTypeSpec("Docs", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            new FileTypeSpec("ZIP", "application/zip")
+    };
+
+    private ResolveInfo resolveDefaultViewer(String mime) {
+        Intent test = new Intent(Intent.ACTION_VIEW);
+        test.setType(mime);
+        return getPackageManager().resolveActivity(test, PackageManager.MATCH_DEFAULT_ONLY);
+    }
+
+    private void triggerOpenWithForType(FileTypeSpec spec) {
+        ResolveInfo current = resolveDefaultViewer(spec.mime);
+        if (current != null && current.activityInfo != null) {
+            String pkg = current.activityInfo.packageName;
+            if (getPackageName().equals(pkg)) {
+                Toast.makeText(this, "ThumbShare is already default for " + spec.label + "!", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            // If another app (not Android ResolverActivity) holds the default, send user to clear its defaults
+            if (!"android".equals(pkg) && !pkg.contains("resolver")) {
+                CharSequence appLbl = current.loadLabel(getPackageManager());
+                Toast.makeText(this,
+                        spec.label + " is currently set to " + appLbl + ". Tap 'Set as default' → 'Clear defaults', then come back.",
+                        Toast.LENGTH_LONG).show();
+                try {
+                    Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:" + pkg));
+                    startActivity(details);
+                    return;
+                } catch (Exception ignored) {}
+            }
+        }
+        // No app holds the default yet: fire ACTION_VIEW so Android prompts "Open with → ThumbShare → Always"
+        try {
+            Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+            viewIntent.setType(spec.mime);
+            startActivity(viewIntent);
+        } catch (Exception e) {
+            Toast.makeText(this, "Open any " + spec.label + " file in My Files and pick ThumbShare → Always", Toast.LENGTH_LONG).show();
         }
     }
 
@@ -137,6 +195,48 @@ public class MainActivity extends Activity {
         appDefaultsBtn.setOnClickListener(v -> openAppDefaultsSettings());
         setupCard.addView(appDefaultsBtn);
         root.addView(setupCard);
+
+        // Set as Open With Menu (Per File Type — how non-root Android assigns ACTION_VIEW defaults)
+        LinearLayout openSetupCard = UiHelper.makeCard(this);
+        openSetupCard.addView(UiHelper.makeSectionTitle(this, "Set as Open With Menu (Per File Type)", accent));
+
+        TextView openHint = new TextView(this);
+        openHint.setText("Android assigns 'Open With' per file type. Tap a type below to prompt 'ThumbShare → Always' (or clear the current default app first).");
+        openHint.setTextColor(UiHelper.TEXT_SECONDARY);
+        openHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        openHint.setPadding(0, 0, 0, UiHelper.dp(this, 10));
+        openSetupCard.addView(openHint);
+
+        LinearLayout currentRow = null;
+        for (int i = 0; i < OPEN_FILE_TYPES.length; i++) {
+            if (i % 3 == 0) {
+                currentRow = new LinearLayout(this);
+                currentRow.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (i > 0) rLp.topMargin = UiHelper.dp(this, 6);
+                currentRow.setLayoutParams(rLp);
+                openSetupCard.addView(currentRow);
+            }
+            final FileTypeSpec spec = OPEN_FILE_TYPES[i];
+            ResolveInfo ri = resolveDefaultViewer(spec.mime);
+            boolean active = ri != null && ri.activityInfo != null
+                    && getPackageName().equals(ri.activityInfo.packageName);
+
+            TextView chip = UiHelper.makeChipButton(
+                    this,
+                    active ? spec.label + " ✓" : spec.label,
+                    active ? UiHelper.WA_GREEN_BG : UiHelper.BG_ELEVATED,
+                    active ? UiHelper.WA_GREEN : UiHelper.TEXT_PRIMARY
+            );
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i % 3 != 0) cLp.leftMargin = UiHelper.dp(this, 6);
+            chip.setLayoutParams(cLp);
+            chip.setOnClickListener(v -> triggerOpenWithForType(spec));
+            currentRow.addView(chip);
+        }
+        root.addView(openSetupCard);
 
         // Quick Test & Arrange Actions
         LinearLayout quickCard = UiHelper.makeCard(this);

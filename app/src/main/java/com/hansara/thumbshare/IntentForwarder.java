@@ -103,7 +103,25 @@ public class IntentForwarder {
         return "ThumbShare";
     }
 
+    /**
+     * Fast non-blocking target resolution for Frame-1 rendering in ChooserActivity.
+     * Uses cached labels and in-memory cached icons without calling ri.loadIcon(pm)
+     * on the UI thread; uncached icons/labels are filled asynchronously in parallel.
+     */
+    public static List<TargetApp> resolveTargetsFast(Context ctx, Intent sourceIntent, boolean isShareMode, boolean includeHidden) {
+        return resolveTargetsInternal(ctx, sourceIntent, isShareMode, includeHidden, false);
+    }
+
+    /**
+     * Full blocking target resolution (used by ArrangeAppsActivity on a background thread),
+     * backed by AppIconCache for instant hits.
+     */
     public static List<TargetApp> resolveTargets(Context ctx, Intent sourceIntent, boolean isShareMode, boolean includeHidden) {
+        return resolveTargetsInternal(ctx, sourceIntent, isShareMode, includeHidden, true);
+    }
+
+    private static List<TargetApp> resolveTargetsInternal(Context ctx, Intent sourceIntent, boolean isShareMode, boolean includeHidden, boolean blockingIcons) {
+        AppIconCache.ensureLabelsLoaded(ctx);
         PackageManager pm = ctx.getPackageManager();
         Intent queryIntent = buildQueryIntent(ctx, sourceIntent, isShareMode);
         List<ResolveInfo> resolved = pm.queryIntentActivities(queryIntent, PackageManager.MATCH_DEFAULT_ONLY);
@@ -134,16 +152,39 @@ public class IntentForwarder {
             boolean isHidden = hidden.contains(key);
             if (isHidden && !includeHidden) continue;
 
-            CharSequence lbl = ri.loadLabel(pm);
-            String label = lbl != null ? lbl.toString() : ri.activityInfo.packageName;
+            String cachedLabel = AppIconCache.getCachedLabel(ctx, key);
+            boolean labelNeedsResolve = false;
+            String label;
+            if (cachedLabel != null && !cachedLabel.isEmpty()) {
+                label = cachedLabel;
+            } else if (blockingIcons) {
+                CharSequence lbl = ri.loadLabel(pm);
+                label = lbl != null ? lbl.toString() : fallbackLabelFromPackage(ri.activityInfo.packageName);
+                AppIconCache.putLabel(ctx, key, label);
+            } else {
+                CharSequence nonLoc = ri.activityInfo.nonLocalizedLabel;
+                if (nonLoc != null && nonLoc.length() > 0) {
+                    label = nonLoc.toString();
+                } else {
+                    label = fallbackLabelFromPackage(ri.activityInfo.packageName);
+                }
+                labelNeedsResolve = true;
+            }
+
+            android.graphics.drawable.Drawable icon = blockingIcons
+                    ? AppIconCache.loadIconBlocking(ctx, key, ri, pm)
+                    : AppIconCache.getMemoryIconDrawable(ctx, key);
+
             TargetApp app = new TargetApp(
                     ri.activityInfo.packageName,
                     ri.activityInfo.name,
                     label,
-                    ri.loadIcon(pm)
+                    icon
             );
             app.pinned = pinned.contains(key);
             app.hidden = isHidden;
+            app.labelNeedsResolve = labelNeedsResolve;
+            app.resolveInfo = ri;
             dedup.put(key, app);
         }
 
@@ -158,6 +199,14 @@ public class IntentForwarder {
             return a.label.compareToIgnoreCase(b.label);
         });
         return list;
+    }
+
+    private static String fallbackLabelFromPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return "App";
+        int lastDot = pkg.lastIndexOf('.');
+        String seg = (lastDot >= 0 && lastDot < pkg.length() - 1) ? pkg.substring(lastDot + 1) : pkg;
+        if (seg.isEmpty()) return pkg;
+        return Character.toUpperCase(seg.charAt(0)) + seg.substring(1);
     }
 
     private static Intent buildQueryIntent(Context ctx, Intent sourceIntent, boolean isShareMode) {
