@@ -6,6 +6,9 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import java.io.File;
+import android.os.Process;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.ResolveInfo;
 import android.net.Uri;
 import android.webkit.MimeTypeMap;
@@ -236,36 +239,173 @@ public class IntentForwarder {
         }
     }
 
-    public static boolean launchTarget(Context ctx, Intent sourceIntent, String packageName, String activityName) {
-        try {
-            Intent forward = new Intent(sourceIntent);
-            forward.setComponent(new ComponentName(packageName, activityName));
-            int grantFlags = Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION;
-            if ((sourceIntent.getFlags() & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0) {
-                grantFlags |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
-            }
-            forward.addFlags(grantFlags);
+    /**
+     * Checks if ThumbShare holds read permission for a content:// URI.
+     * If permission was omitted by the source app (e.g. MIUI Launcher sharing base.apk
+     * via ACTION_CHOOSER without ClipData, AOSP #176280829), re-maps readable installed
+     * APKs through DummyFileProvider so sharing works seamlessly.
+     */
+    private static Uri repairUriIfNeeded(Context ctx, Uri uri, String mime) {
+        if (uri == null || !"content".equalsIgnoreCase(uri.getScheme())) return uri;
+        if (DummyFileProvider.AUTHORITY.equals(uri.getAuthority())) return uri;
 
-            if (Intent.ACTION_VIEW.equals(forward.getAction())) {
-                Uri data = forward.getData();
-                String mime = resolveMimeType(ctx, sourceIntent);
-                if (data != null && mime != null && !mime.isEmpty() && (forward.getType() == null || "*/*".equals(forward.getType()))) {
-                    forward.setDataAndType(data, mime);
+        int perm = ctx.checkUriPermission(
+                uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        if (perm == PackageManager.PERMISSION_GRANTED) {
+            return uri;
+        }
+
+        // Check if this is an installed app APK share (e.g. /data_app/.../<pkg>-.../base.apk)
+        String s = uri.toString();
+        boolean looksLikeApk = "application/vnd.android.package-archive".equalsIgnoreCase(mime)
+                || s.endsWith(".apk")
+                || s.contains("data_app")
+                || s.contains("base.apk");
+        if (looksLikeApk) {
+            String pkg = findInstalledPackageInUri(ctx, uri);
+            if (pkg != null) {
+                return DummyFileProvider.apkUriFor(pkg);
+            }
+        }
+        return uri;
+    }
+
+    private static String findInstalledPackageInUri(Context ctx, Uri uri) {
+        PackageManager pm = ctx.getPackageManager();
+        List<String> segs = uri.getPathSegments();
+        if (segs != null) {
+            for (String seg : segs) {
+                if (seg == null || seg.isEmpty()) continue;
+                // Segments look like "cn.wps.moffice_mod-31I3N6XmceN57hRDZVkySw==" or "com.example.app-1"
+                String candidate = seg;
+                int dash = candidate.indexOf('-');
+                if (dash > 0) {
+                    candidate = candidate.substring(0, dash);
                 }
-                if (forward.getClipData() == null && data != null && "content".equalsIgnoreCase(data.getScheme())) {
-                    forward.setClipData(ClipData.newRawUri(null, data));
+                if (candidate.endsWith(".apk")) {
+                    candidate = candidate.substring(0, candidate.length() - 4);
+                }
+                if (!candidate.contains(".")) continue;
+                try {
+                    ApplicationInfo ai = pm.getApplicationInfo(candidate, 0);
+                    if (ai != null && ai.publicSourceDir != null && new File(ai.publicSourceDir).canRead()) {
+                        return candidate;
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Repairs any ungranted APK URIs inside EXTRA_STREAM / ClipData / data and ensures
+     * ClipData is populated so FLAG_GRANT_READ_URI_PERMISSION propagates cleanly.
+     */
+    private static void sanitizeAndAttachStreamUris(Context ctx, Intent targetIntent, Intent sourceIntent) {
+        String mime = targetIntent.getType();
+        if (mime == null && sourceIntent != null) mime = sourceIntent.getType();
+        String action = targetIntent.getAction();
+
+        if (Intent.ACTION_SEND.equals(action)) {
+            Uri stream = targetIntent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (stream != null) {
+                Uri fixed = repairUriIfNeeded(ctx, stream, mime);
+                if (!fixed.equals(stream)) {
+                    targetIntent.putExtra(Intent.EXTRA_STREAM, fixed);
+                    targetIntent.setClipData(ClipData.newRawUri(null, fixed));
+                } else if (targetIntent.getClipData() == null) {
+                    targetIntent.setClipData(ClipData.newRawUri(null, fixed));
                 }
             }
-            ClipData clip = sourceIntent.getClipData();
-            if (clip != null) {
-                forward.setClipData(clip);
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            ArrayList<Uri> streams = targetIntent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            if (streams != null && !streams.isEmpty()) {
+                ArrayList<Uri> fixedList = new ArrayList<>(streams.size());
+                boolean changed = false;
+                ClipData clip = null;
+                for (Uri u : streams) {
+                    Uri fixed = repairUriIfNeeded(ctx, u, mime);
+                    if (u != null && !fixed.equals(u)) changed = true;
+                    fixedList.add(fixed);
+                    if (fixed != null) {
+                        if (clip == null) {
+                            clip = ClipData.newRawUri(null, fixed);
+                        } else {
+                            clip.addItem(new ClipData.Item(fixed));
+                        }
+                    }
+                }
+                if (changed) {
+                    targetIntent.putParcelableArrayListExtra(Intent.EXTRA_STREAM, fixedList);
+                    if (clip != null) targetIntent.setClipData(clip);
+                } else if (targetIntent.getClipData() == null && clip != null) {
+                    targetIntent.setClipData(clip);
+                }
             }
-            ctx.startActivity(forward);
+        } else if (Intent.ACTION_VIEW.equals(action)) {
+            Uri data = targetIntent.getData();
+            if (data != null) {
+                Uri fixed = repairUriIfNeeded(ctx, data, mime);
+                if (!fixed.equals(data)) {
+                    targetIntent.setDataAndType(fixed, mime);
+                    targetIntent.setClipData(ClipData.newRawUri(null, fixed));
+                } else if (targetIntent.getClipData() == null && "content".equalsIgnoreCase(fixed.getScheme())) {
+                    targetIntent.setClipData(ClipData.newRawUri(null, fixed));
+                }
+            }
+        }
+    }
+
+    private static boolean startWithUriPermissionFallback(Context ctx, Intent intent, String errPrefix) {
+        try {
+            ctx.startActivity(intent);
             return true;
+        } catch (SecurityException se) {
+            // Retry once without FLAG_GRANT_READ_URI_PERMISSION in case provider does not require a grant
+            try {
+                Intent stripped = new Intent(intent);
+                stripped.setFlags(intent.getFlags()
+                        & ~Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        & ~Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                stripped.setClipData(null);
+                ctx.startActivity(stripped);
+                return true;
+            } catch (Exception ignored) {}
+            Toast.makeText(ctx,
+                    "The source app didn't grant file permission to third-party share menus (Android 11 restriction).",
+                    Toast.LENGTH_LONG).show();
+            return false;
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(ctx, errPrefix + " is not installed", Toast.LENGTH_SHORT).show();
+            return false;
         } catch (Exception e) {
-            Toast.makeText(ctx, "Could not launch app: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            Toast.makeText(ctx, errPrefix + ": " + e.getMessage(), Toast.LENGTH_SHORT).show();
             return false;
         }
+    }
+
+    public static boolean launchTarget(Context ctx, Intent sourceIntent, String packageName, String activityName) {
+        Intent forward = new Intent(sourceIntent);
+        forward.setComponent(new ComponentName(packageName, activityName));
+        int grantFlags = Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION;
+        if ((sourceIntent.getFlags() & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0) {
+            grantFlags |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+        }
+        forward.addFlags(grantFlags);
+
+        if (Intent.ACTION_VIEW.equals(forward.getAction())) {
+            Uri data = forward.getData();
+            String mime = resolveMimeType(ctx, sourceIntent);
+            if (data != null && mime != null && !mime.isEmpty() && (forward.getType() == null || "*/*".equals(forward.getType()))) {
+                forward.setDataAndType(data, mime);
+            }
+        }
+        ClipData clip = sourceIntent.getClipData();
+        if (clip != null) {
+            forward.setClipData(clip);
+        }
+        sanitizeAndAttachStreamUris(ctx, forward, sourceIntent);
+        return startWithUriPermissionFallback(ctx, forward, "Could not launch app");
     }
 
     public static boolean shareToWhatsAppContact(Context ctx, Intent sourceIntent, WhatsAppContact contact, Prefs prefs) {
@@ -306,66 +446,53 @@ public class IntentForwarder {
         }
 
         // Direct JID share — works for WhatsApp Groups (@g.us), 1:1 contacts (@s.whatsapp.net), text, images, videos & files
-        try {
-            Intent waIntent = new Intent(Intent.ACTION_SEND_MULTIPLE.equals(action)
-                    ? Intent.ACTION_SEND_MULTIPLE : Intent.ACTION_SEND);
-            waIntent.setPackage(waPkg);
-            if (sourceIntent.getType() != null) {
-                waIntent.setType(sourceIntent.getType());
-            } else {
-                waIntent.setType("text/plain");
-            }
-            if (sourceIntent.getExtras() != null) {
-                waIntent.putExtras(sourceIntent.getExtras());
-            }
-            if (text != null && !waIntent.hasExtra(Intent.EXTRA_TEXT)) {
-                waIntent.putExtra(Intent.EXTRA_TEXT, text);
-            }
-            waIntent.putExtra("jid", effectiveJid);
-            if (sourceIntent.getClipData() != null) {
-                waIntent.setClipData(sourceIntent.getClipData());
-            }
-            waIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            ctx.startActivity(waIntent);
-            prefs.incrementWhatsAppContactCount(contact.id);
-            return true;
-        } catch (ActivityNotFoundException e) {
-            Toast.makeText(ctx, appName + " is not installed", Toast.LENGTH_SHORT).show();
-            return false;
-        } catch (Exception e) {
-            Toast.makeText(ctx, "Direct share failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
-            return false;
+        Intent waIntent = new Intent(Intent.ACTION_SEND_MULTIPLE.equals(action)
+                ? Intent.ACTION_SEND_MULTIPLE : Intent.ACTION_SEND);
+        waIntent.setPackage(waPkg);
+        if (sourceIntent.getType() != null) {
+            waIntent.setType(sourceIntent.getType());
+        } else {
+            waIntent.setType("text/plain");
         }
+        if (sourceIntent.getExtras() != null) {
+            waIntent.putExtras(sourceIntent.getExtras());
+        }
+        if (text != null && !waIntent.hasExtra(Intent.EXTRA_TEXT)) {
+            waIntent.putExtra(Intent.EXTRA_TEXT, text);
+        }
+        waIntent.putExtra("jid", effectiveJid);
+        if (sourceIntent.getClipData() != null) {
+            waIntent.setClipData(sourceIntent.getClipData());
+        }
+        waIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        sanitizeAndAttachStreamUris(ctx, waIntent, sourceIntent);
+        boolean ok = startWithUriPermissionFallback(ctx, waIntent, appName);
+        if (ok) {
+            prefs.incrementWhatsAppContactCount(contact.id);
+        }
+        return ok;
     }
 
     public static boolean shareToWhatsAppApp(Context ctx, Intent sourceIntent, boolean useBusiness) {
         String waPkg = useBusiness ? PKG_WHATSAPP_BUSINESS : PKG_WHATSAPP;
         String appName = useBusiness ? "WhatsApp Business" : "WhatsApp";
-        try {
-            String action = sourceIntent != null && Intent.ACTION_SEND_MULTIPLE.equals(sourceIntent.getAction())
-                    ? Intent.ACTION_SEND_MULTIPLE : Intent.ACTION_SEND;
-            Intent waIntent = new Intent(action);
-            waIntent.setPackage(waPkg);
-            if (sourceIntent != null && sourceIntent.getType() != null) {
-                waIntent.setType(sourceIntent.getType());
-            } else {
-                waIntent.setType("text/plain");
-            }
-            if (sourceIntent != null && sourceIntent.getExtras() != null) {
-                waIntent.putExtras(sourceIntent.getExtras());
-            }
-            if (sourceIntent != null && sourceIntent.getClipData() != null) {
-                waIntent.setClipData(sourceIntent.getClipData());
-            }
-            waIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            ctx.startActivity(waIntent);
-            return true;
-        } catch (ActivityNotFoundException e) {
-            Toast.makeText(ctx, appName + " is not installed", Toast.LENGTH_SHORT).show();
-            return false;
-        } catch (Exception e) {
-            Toast.makeText(ctx, "Could not open " + appName + ": " + e.getMessage(), Toast.LENGTH_SHORT).show();
-            return false;
+        String action = sourceIntent != null && Intent.ACTION_SEND_MULTIPLE.equals(sourceIntent.getAction())
+                ? Intent.ACTION_SEND_MULTIPLE : Intent.ACTION_SEND;
+        Intent waIntent = new Intent(action);
+        waIntent.setPackage(waPkg);
+        if (sourceIntent != null && sourceIntent.getType() != null) {
+            waIntent.setType(sourceIntent.getType());
+        } else {
+            waIntent.setType("text/plain");
         }
+        if (sourceIntent != null && sourceIntent.getExtras() != null) {
+            waIntent.putExtras(sourceIntent.getExtras());
+        }
+        if (sourceIntent != null && sourceIntent.getClipData() != null) {
+            waIntent.setClipData(sourceIntent.getClipData());
+        }
+        waIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        sanitizeAndAttachStreamUris(ctx, waIntent, sourceIntent);
+        return startWithUriPermissionFallback(ctx, waIntent, appName);
     }
 }
