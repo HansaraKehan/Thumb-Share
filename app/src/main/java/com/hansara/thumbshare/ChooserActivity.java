@@ -221,6 +221,15 @@ public class ChooserActivity extends Activity {
         isShareMode = IntentForwarder.isShareIntent(incomingIntent);
         boolean forceChooser = incomingIntent.getBooleanExtra("thumbshare_force_chooser", false);
 
+        // If launched from MainActivity's Open With setup probe (user picked ThumbShare -> Always), confirm & return cleanly
+        if (!isShareMode && !forceChooser
+                && incomingIntent.getData() != null
+                && DummyFileProvider.AUTHORITY.equals(incomingIntent.getData().getAuthority())) {
+            Toast.makeText(this, "ThumbShare set as Open With menu ✓", Toast.LENGTH_SHORT).show();
+            finishClean();
+            return;
+        }
+
         // If Open With has a remembered "Always" default, forward immediately
         if (!isShareMode && !forceChooser) {
             String typeKey = IntentForwarder.getOpenTypeKey(this, incomingIntent);
@@ -466,6 +475,8 @@ public class ChooserActivity extends Activity {
         gridWrap.addView(appGrid);
 
         gridScrollView.addView(gridWrap);
+        gridScrollView.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, computeCollapsedGridHeightPx()));
         sheet.addView(gridScrollView);
     }
 
@@ -476,7 +487,7 @@ public class ChooserActivity extends Activity {
         openPagerScroll.setHorizontalScrollBarEnabled(false);
         openPagerScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         openPagerScroll.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, computeCollapsedGridHeightPx()));
 
         openPagesContainer = new LinearLayout(this);
         openPagesContainer.setOrientation(LinearLayout.HORIZONTAL);
@@ -566,8 +577,7 @@ public class ChooserActivity extends Activity {
         if (startH <= 0) startH = computeCollapsedGridHeightPx();
         int targetH = expanded ? computeExpandedGridHeightPx() : computeCollapsedGridHeightPx();
 
-        // Update sheet width/margins smoothly without changing Gravity.BOTTOM (prevents translucent-window flicker)
-        applySheetContainerParams();
+        // Keep the box width, margins, and corner radius identical—only animate grid height (zero horizontal jitter)
         gridScrollView.setVerticalScrollBarEnabled(expanded);
         if (!expanded) {
             gridScrollView.scrollTo(0, 0);
@@ -605,13 +615,14 @@ public class ChooserActivity extends Activity {
         int screenW = dm.widthPixels;
         int align = prefs.getThumbAlignment();
 
-        boolean fullWidth = (isShareMode && isExpanded) || (align == Prefs.ALIGN_FULL);
+        // Keep box width, margins, and corner radius constant in both collapsed & expanded states
+        boolean fullWidth = (align == Prefs.ALIGN_FULL);
         int sheetWidth = fullWidth ? ViewGroup.LayoutParams.MATCH_PARENT : (int) (screenW * 0.84f);
 
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 sheetWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
-        int sideMargin = (isShareMode && isExpanded) ? 0 : UiHelper.dp(this, 8);
-        int bottomMargin = (isShareMode && isExpanded) ? 0 : UiHelper.dp(this, Math.max(8, prefs.getBottomOffsetDp()));
+        int sideMargin = UiHelper.dp(this, 8);
+        int bottomMargin = UiHelper.dp(this, Math.max(8, prefs.getBottomOffsetDp()));
         lp.setMargins(sideMargin, UiHelper.dp(this, 8), sideMargin, bottomMargin);
 
         if (fullWidth) {
@@ -622,24 +633,15 @@ public class ChooserActivity extends Activity {
             lp.gravity = Gravity.BOTTOM | Gravity.START;
         }
         sheet.setLayoutParams(lp);
-        sheet.setBackground(UiHelper.sheetBg(this, UiHelper.BG_SURFACE, (isShareMode && isExpanded) ? 16 : 22));
+        sheet.setBackground(UiHelper.sheetBg(this, UiHelper.BG_SURFACE, 22));
     }
 
     private int computeCollapsedGridHeightPx() {
-        int cols = Math.max(1, prefs.getGridColumns());
-        int totalRows = (currentTargets.size() + cols - 1) / cols;
-        int maxRows = prefs.getCollapsedRows();
-        if (totalRows <= 0) return UiHelper.dp(this, 80);
-
-        int visibleRows = Math.min(totalRows, maxRows);
-        int estRowHeight = estimateSingleRowHeightPx();
-        if (appGrid != null && appGrid.getChildCount() > 0 && appGrid.getChildAt(0).getHeight() > 0) {
-            estRowHeight = appGrid.getChildAt(0).getHeight();
-        }
-
+        int maxRows = Math.max(1, prefs.getCollapsedRows());
+        int rowHeight = estimateSingleRowHeightPx();
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        int maxAllowed = (int) (dm.heightPixels * 0.50f);
-        return Math.min(estRowHeight * visibleRows, maxAllowed);
+        int maxAllowed = (int) (dm.heightPixels * 0.52f);
+        return Math.min(rowHeight * maxRows, maxAllowed);
     }
 
     private int computeExpandedGridHeightPx() {
@@ -652,8 +654,9 @@ public class ChooserActivity extends Activity {
         } else {
             sheetNonGridH = UiHelper.dp(this, waContainer != null ? 190 : 90);
         }
-        int topSafe = UiHelper.dp(this, 24);
-        return Math.max(computeCollapsedGridHeightPx(), rootH - sheetNonGridH - topSafe);
+        int bottomMargin = UiHelper.dp(this, Math.max(8, prefs.getBottomOffsetDp()));
+        int topSafe = UiHelper.dp(this, 28);
+        return Math.max(computeCollapsedGridHeightPx(), rootH - sheetNonGridH - bottomMargin - topSafe);
     }
 
     private void applyCollapsedRowHeight() {
@@ -672,7 +675,12 @@ public class ChooserActivity extends Activity {
     private int estimateSingleRowHeightPx() {
         int iconPx = UiHelper.dp(this, prefs.getIconSizeDp());
         int spacingPx = UiHelper.dp(this, prefs.getIconSpacingDp());
-        int labelPx = prefs.isShowLabels() ? UiHelper.dp(this, 20) : 0;
+        int labelPx = 0;
+        if (prefs.isShowLabels()) {
+            float spPx = TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_SP, 11f, getResources().getDisplayMetrics());
+            labelPx = (int) Math.ceil(spPx * 1.45f) + UiHelper.dp(this, 5);
+        }
         return iconPx + UiHelper.dp(this, 6) + (spacingPx * 2) + labelPx;
     }
 
@@ -1152,7 +1160,6 @@ public class ChooserActivity extends Activity {
         }
 
         applyCollapsedRowHeight();
-        appGrid.post(this::applyCollapsedRowHeight);
     }
 
     private void renderOpenWithHorizontalSets() {
@@ -1212,7 +1219,7 @@ public class ChooserActivity extends Activity {
             glp.width = 0;
             glp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
         }
-        glp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+        glp.height = estimateSingleRowHeightPx();
         cell.setLayoutParams(glp);
 
         FrameLayout iconFrame = new FrameLayout(this);

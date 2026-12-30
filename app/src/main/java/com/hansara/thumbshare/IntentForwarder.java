@@ -240,9 +240,11 @@ public class IntentForwarder {
         try {
             Intent forward = new Intent(sourceIntent);
             forward.setComponent(new ComponentName(packageName, activityName));
-            forward.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                    | Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            int grantFlags = Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            if ((sourceIntent.getFlags() & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0) {
+                grantFlags |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+            }
+            forward.addFlags(grantFlags);
 
             if (Intent.ACTION_VIEW.equals(forward.getAction())) {
                 Uri data = forward.getData();

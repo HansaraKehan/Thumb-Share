@@ -72,41 +72,53 @@ public class MainActivity extends Activity {
     private static class FileTypeSpec {
         final String label;
         final String mime;
-        FileTypeSpec(String label, String mime) {
+        final String fileName;
+        FileTypeSpec(String label, String mime, String fileName) {
             this.label = label;
             this.mime = mime;
+            this.fileName = fileName;
         }
     }
 
     private static final FileTypeSpec[] OPEN_FILE_TYPES = new FileTypeSpec[]{
-            new FileTypeSpec("PDF", "application/pdf"),
-            new FileTypeSpec("Images", "image/jpeg"),
-            new FileTypeSpec("Videos", "video/mp4"),
-            new FileTypeSpec("Audio", "audio/mpeg"),
-            new FileTypeSpec("Text", "text/plain"),
-            new FileTypeSpec("Docs", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
-            new FileTypeSpec("ZIP", "application/zip")
+            new FileTypeSpec("PDF", "application/pdf", "sample.pdf"),
+            new FileTypeSpec("Images", "image/jpeg", "sample.jpg"),
+            new FileTypeSpec("Videos", "video/mp4", "sample.mp4"),
+            new FileTypeSpec("Audio", "audio/mpeg", "sample.mp3"),
+            new FileTypeSpec("Text", "text/plain", "sample.txt"),
+            new FileTypeSpec("Docs", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "sample.docx"),
+            new FileTypeSpec("ZIP", "application/zip", "sample.zip")
     };
 
-    private ResolveInfo resolveDefaultViewer(String mime) {
-        Intent test = new Intent(Intent.ACTION_VIEW);
-        test.setType(mime);
-        return getPackageManager().resolveActivity(test, PackageManager.MATCH_DEFAULT_ONLY);
+    private Intent buildContentViewProbeIntent(FileTypeSpec spec) {
+        Intent i = new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(DummyFileProvider.uriFor(spec.fileName), spec.mime);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        return i;
+    }
+
+    private ResolveInfo resolveDefaultViewer(FileTypeSpec spec) {
+        return getPackageManager().resolveActivity(
+                buildContentViewProbeIntent(spec), PackageManager.MATCH_DEFAULT_ONLY);
     }
 
     private void triggerOpenWithForType(FileTypeSpec spec) {
-        ResolveInfo current = resolveDefaultViewer(spec.mime);
+        ResolveInfo current = resolveDefaultViewer(spec);
         if (current != null && current.activityInfo != null) {
             String pkg = current.activityInfo.packageName;
             if (getPackageName().equals(pkg)) {
-                Toast.makeText(this, "ThumbShare is already default for " + spec.label + "!", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "ThumbShare is already default for " + spec.label + " ✓", Toast.LENGTH_SHORT).show();
                 return;
             }
-            // If another app (not Android ResolverActivity) holds the default, send user to clear its defaults
-            if (!"android".equals(pkg) && !pkg.contains("resolver")) {
+            // If another app (not Android ResolverActivity) holds the content:// default, open its info page to clear defaults
+            boolean isSystemResolver = "android".equals(pkg)
+                    || pkg.contains("resolver")
+                    || pkg.contains("intentresolver")
+                    || "com.android.internal.app".equals(pkg);
+            if (!isSystemResolver) {
                 CharSequence appLbl = current.loadLabel(getPackageManager());
                 Toast.makeText(this,
-                        spec.label + " is currently set to " + appLbl + ". Tap 'Set as default' → 'Clear defaults', then come back.",
+                        spec.label + " is currently set to " + appLbl + ". Tap 'Set as default' → 'Clear defaults', then come back and tap " + spec.label + " again.",
                         Toast.LENGTH_LONG).show();
                 try {
                     Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -116,11 +128,9 @@ public class MainActivity extends Activity {
                 } catch (Exception ignored) {}
             }
         }
-        // No app holds the default yet: fire ACTION_VIEW so Android prompts "Open with → ThumbShare → Always"
+        // Fire real content:// ACTION_VIEW so Android shows "Open with → ThumbShare → Always"
         try {
-            Intent viewIntent = new Intent(Intent.ACTION_VIEW);
-            viewIntent.setType(spec.mime);
-            startActivity(viewIntent);
+            startActivity(buildContentViewProbeIntent(spec));
         } catch (Exception e) {
             Toast.makeText(this, "Open any " + spec.label + " file in My Files and pick ThumbShare → Always", Toast.LENGTH_LONG).show();
         }
@@ -219,7 +229,7 @@ public class MainActivity extends Activity {
                 openSetupCard.addView(currentRow);
             }
             final FileTypeSpec spec = OPEN_FILE_TYPES[i];
-            ResolveInfo ri = resolveDefaultViewer(spec.mime);
+            ResolveInfo ri = resolveDefaultViewer(spec);
             boolean active = ri != null && ri.activityInfo != null
                     && getPackageName().equals(ri.activityInfo.packageName);
 
@@ -267,7 +277,8 @@ public class MainActivity extends Activity {
         testOpen.setOnClickListener(v -> {
             Intent i = new Intent(this, ChooserActivity.class);
             i.setAction(Intent.ACTION_VIEW);
-            i.setData(Uri.parse("https://github.com"));
+            i.setDataAndType(DummyFileProvider.uriFor("sample.pdf"), "application/pdf");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             i.putExtra("thumbshare_force_chooser", true);
             startActivity(i);
         });
