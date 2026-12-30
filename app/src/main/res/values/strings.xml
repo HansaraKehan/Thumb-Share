@@ -4,4 +4,5 @@
     <string name="share_via_thumbshare">ThumbShare</string>
     <string name="open_with_thumbshare">ThumbShare</string>
     <string name="arrange_apps">Arrange &amp; Hide Apps</string>
+    <string name="wa_listener_label">ThumbShare WhatsApp &amp; Group Detector</string>
 </resources>

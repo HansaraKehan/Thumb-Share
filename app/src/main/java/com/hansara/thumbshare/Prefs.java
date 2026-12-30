@@ -71,6 +71,15 @@ public class Prefs {
         sp.edit().putInt("icon_spacing_dp", Math.max(4, Math.min(20, dp))).apply();
     }
 
+    // Initial collapsed rows shown in thumb zone (2..6, default 3)
+    public int getCollapsedRows() {
+        return sp.getInt("collapsed_rows", 3);
+    }
+
+    public void setCollapsedRows(int rows) {
+        sp.edit().putInt("collapsed_rows", Math.max(2, Math.min(6, rows))).apply();
+    }
+
     // Max sheet height percentage of screen (35..80, default 58)
     public int getSheetHeightPercent() {
         return sp.getInt("sheet_height_pct", 58);
@@ -107,13 +116,13 @@ public class Prefs {
         sp.edit().putBoolean("show_labels", show).apply();
     }
 
-    // WhatsApp bar position: 0=Bottom (closest to thumb), 1=Top
+    // WhatsApp & WA Business bar position: 1=Top (above 3-row menu, default), 0=Bottom
     public int getWaBarPosition() {
-        return sp.getInt("wa_bar_pos", WA_POS_BOTTOM);
+        return sp.getInt("wa_bar_pos_v2", WA_POS_TOP);
     }
 
     public void setWaBarPosition(int pos) {
-        sp.edit().putInt("wa_bar_pos", pos).apply();
+        sp.edit().putInt("wa_bar_pos_v2", pos).apply();
     }
 
     // Remembered inline WhatsApp filter tab: 0=All, 1=WA, 2=WA Biz
@@ -243,6 +252,56 @@ public class Prefs {
                 break;
             }
         }
+        saveWhatsAppContacts(list);
+    }
+
+
+    public synchronized void upsertAutoWhatsAppTarget(String jid, String name, String phone,
+                                                      boolean useBusiness, boolean isGroup) {
+        List<WhatsAppContact> list = getWhatsAppContacts();
+        for (WhatsAppContact c : list) {
+            if (c.useBusiness == useBusiness && jid.equalsIgnoreCase(c.getJid())) {
+                if (name != null && !name.isEmpty()) {
+                    c.name = name;
+                }
+                c.jid = jid;
+                c.isGroup = isGroup;
+                c.shareCount++;
+                saveWhatsAppContacts(list);
+                return;
+            }
+        }
+
+        // Cap auto-detected entries to keep storage ultra-lightweight
+        int autoCount = 0;
+        for (WhatsAppContact c : list) {
+            if (c.autoDetected) autoCount++;
+        }
+        if (autoCount >= 24) {
+            int lowestIdx = -1;
+            int lowestScore = Integer.MAX_VALUE;
+            for (int i = 0; i < list.size(); i++) {
+                WhatsAppContact c = list.get(i);
+                if (c.autoDetected && c.shareCount < lowestScore) {
+                    lowestScore = c.shareCount;
+                    lowestIdx = i;
+                }
+            }
+            if (lowestIdx >= 0) {
+                list.remove(lowestIdx);
+            }
+        }
+
+        list.add(new WhatsAppContact(
+                "auto_" + (useBusiness ? "b_" : "p_") + jid,
+                name,
+                phone,
+                jid,
+                useBusiness,
+                isGroup,
+                true,
+                1
+        ));
         saveWhatsAppContacts(list);
     }
 

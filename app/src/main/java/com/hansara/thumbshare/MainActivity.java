@@ -2,13 +2,15 @@ package com.hansara.thumbshare;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.role.RoleManager;
 import android.content.Intent;
-import android.database.Cursor;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
-import android.provider.ContactsContract;
-import android.text.InputType;
+import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -21,13 +23,13 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
 public class MainActivity extends Activity {
-    private static final int REQ_PICK_CONTACT = 1001;
+    private static final int REQ_ROLE_BROWSER = 1002;
     private Prefs prefs;
-    private boolean pendingPickIsBusiness = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -36,8 +38,80 @@ public class MainActivity extends Activity {
         buildUi();
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        buildUi();
+    }
+
+    private boolean isDefaultLinkOpener() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            RoleManager rm = (RoleManager) getSystemService(ROLE_SERVICE);
+            if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_BROWSER)) {
+                return rm.isRoleHeld(RoleManager.ROLE_BROWSER);
+            }
+        }
+        Intent test = new Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"));
+        ResolveInfo ri = getPackageManager().resolveActivity(test, PackageManager.MATCH_DEFAULT_ONLY);
+        return ri != null && ri.activityInfo != null && getPackageName().equals(ri.activityInfo.packageName);
+    }
+
+    private void requestDefaultOpenWithMenu() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            RoleManager rm = (RoleManager) getSystemService(ROLE_SERVICE);
+            if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_BROWSER)) {
+                if (rm.isRoleHeld(RoleManager.ROLE_BROWSER)) {
+                    Toast.makeText(this, "ThumbShare is already your default Open With menu", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                try {
+                    Intent intent = rm.createRequestRoleIntent(RoleManager.ROLE_BROWSER);
+                    startActivityForResult(intent, REQ_ROLE_BROWSER);
+                    return;
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        openDefaultAppsSettings();
+    }
+
+    private void openDefaultAppsSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
+        } catch (Exception e) {
+            try {
+                Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(details);
+            } catch (Exception ignored) {
+                Toast.makeText(this, "Open Android Settings > Apps > Default apps", Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private boolean isNotificationListenerEnabled() {
+        String flat = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
+        return flat != null && flat.contains(getPackageName());
+    }
+
+    private void openNotificationListenerSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+        } catch (Exception e) {
+            Toast.makeText(this, "Open Settings > Notifications > Notification access > ThumbShare", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void triggerSystemShareSheet() {
+        Intent share = new Intent(Intent.ACTION_SEND);
+        share.setType("text/plain");
+        share.putExtra(Intent.EXTRA_TEXT, "Pin ThumbShare in your Share menu for 1-tap access");
+        startActivity(Intent.createChooser(share, "Select or Long-Press ThumbShare to Pin"));
+    }
+
     private void buildUi() {
         int accent = prefs.getAccentColor();
+        boolean isDefault = isDefaultLinkOpener();
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(UiHelper.BG_PRIMARY);
@@ -60,6 +134,54 @@ public class MainActivity extends Activity {
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         subtitle.setPadding(0, UiHelper.dp(this, 2), 0, UiHelper.dp(this, 16));
         root.addView(subtitle);
+
+        // Set as Default Menu Card
+        LinearLayout setupCard = UiHelper.makeCard(this);
+        setupCard.addView(UiHelper.makeSectionTitle(this, "Activate as Default Menu", accent));
+
+        TextView statusTv = new TextView(this);
+        statusTv.setText(isDefault
+                ? "Open With Menu: Active (set as default link handler)"
+                : "Open With Menu: Not set yet — tap below to prompt Android to set ThumbShare as default.");
+        statusTv.setTextColor(isDefault ? UiHelper.WA_GREEN : UiHelper.TEXT_SECONDARY);
+        statusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        statusTv.setPadding(0, 0, 0, UiHelper.dp(this, 10));
+        setupCard.addView(statusTv);
+
+        TextView setDefaultBtn = UiHelper.makeChipButton(
+                this,
+                isDefault ? "Default Open With Menu Active ✓" : "Set as Default Open With Menu",
+                isDefault ? UiHelper.WA_GREEN_BG : accent,
+                isDefault ? UiHelper.WA_GREEN : Color.WHITE
+        );
+        setDefaultBtn.setOnClickListener(v -> requestDefaultOpenWithMenu());
+        setupCard.addView(setDefaultBtn);
+
+        LinearLayout sysRow = new LinearLayout(this);
+        sysRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        srLp.topMargin = UiHelper.dp(this, 8);
+        sysRow.setLayoutParams(srLp);
+
+        TextView pinShareBtn = UiHelper.makeChipButton(this, "Pin in Share Menu", UiHelper.BG_ELEVATED, UiHelper.TEXT_PRIMARY);
+        TextView sysDefaultBtn = UiHelper.makeChipButton(this, "System Defaults", UiHelper.BG_ELEVATED, UiHelper.TEXT_SECONDARY);
+
+        LinearLayout.LayoutParams sLp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        sLp1.rightMargin = UiHelper.dp(this, 6);
+        pinShareBtn.setLayoutParams(sLp1);
+
+        LinearLayout.LayoutParams sLp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        sLp2.leftMargin = UiHelper.dp(this, 6);
+        sysDefaultBtn.setLayoutParams(sLp2);
+
+        pinShareBtn.setOnClickListener(v -> triggerSystemShareSheet());
+        sysDefaultBtn.setOnClickListener(v -> openDefaultAppsSettings());
+
+        sysRow.addView(pinShareBtn);
+        sysRow.addView(sysDefaultBtn);
+        setupCard.addView(sysRow);
+        root.addView(setupCard);
 
         // Quick Test & Arrange Actions
         LinearLayout quickCard = UiHelper.makeCard(this);
@@ -119,46 +241,43 @@ public class MainActivity extends Activity {
         quickCard.addView(clearDefaultsBtn);
         root.addView(quickCard);
 
-        // WhatsApp & WhatsApp Business Frequent Contacts Card
+        // WhatsApp & WhatsApp Business Auto-Sync Card (Zero manual contact selection)
         LinearLayout waCard = UiHelper.makeCard(this);
-        waCard.addView(UiHelper.makeSectionTitle(this, "WhatsApp & WA Business Frequent Contacts", UiHelper.WA_GREEN));
+        waCard.addView(UiHelper.makeSectionTitle(this, "WhatsApp & WA Business Auto-Sync", UiHelper.WA_GREEN));
 
-        // Direct pick buttons differentiated for WA vs WA Business
-        LinearLayout waPickRow = new LinearLayout(this);
-        waPickRow.setOrientation(LinearLayout.HORIZONTAL);
+        boolean notifActive = isNotificationListenerEnabled();
+        TextView autoDetectBtn = UiHelper.makeChipButton(
+                this,
+                notifActive ? "WhatsApp & WA Business Sync: Active ✓" : "Enable WhatsApp & WA Business Sync",
+                notifActive ? UiHelper.WA_GREEN_BG : accent,
+                notifActive ? UiHelper.WA_GREEN : Color.WHITE
+        );
+        LinearLayout.LayoutParams adLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        adLp.bottomMargin = UiHelper.dp(this, 6);
+        autoDetectBtn.setLayoutParams(adLp);
+        autoDetectBtn.setOnClickListener(v -> openNotificationListenerSettings());
+        waCard.addView(autoDetectBtn);
 
-        TextView pickWaBtn = UiHelper.makeChipButton(this, "+ Pick WA", UiHelper.WA_GREEN_BG, UiHelper.WA_GREEN);
-        TextView pickBizBtn = UiHelper.makeChipButton(this, "+ Pick WA Biz", UiHelper.WA_BIZ_BG, UiHelper.WA_BIZ_AMBER);
-        TextView addManualBtn = UiHelper.makeChipButton(this, "+ Manual", UiHelper.BG_ELEVATED, UiHelper.TEXT_PRIMARY);
+        TextView autoHint = new TextView(this);
+        autoHint.setText(notifActive
+                ? "Automatically syncs your frequent WhatsApp & WA Business chats, groups, and avatars directly from WhatsApp (no contact picking needed, no message text stored)."
+                : "Grant Notification Access so ThumbShare can automatically detect your frequent WhatsApp & WA Business chats and groups directly from WhatsApp.");
+        autoHint.setTextColor(UiHelper.TEXT_SECONDARY);
+        autoHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        autoHint.setPadding(0, 0, 0, UiHelper.dp(this, 10));
+        waCard.addView(autoHint);
 
-        LinearLayout.LayoutParams wLp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        wLp1.rightMargin = UiHelper.dp(this, 5);
-        pickWaBtn.setLayoutParams(wLp1);
-
-        LinearLayout.LayoutParams wLp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        wLp2.rightMargin = UiHelper.dp(this, 5);
-        pickBizBtn.setLayoutParams(wLp2);
-
-        LinearLayout.LayoutParams wLp3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f);
-        addManualBtn.setLayoutParams(wLp3);
-
-        pickWaBtn.setOnClickListener(v -> launchContactPicker(false));
-        pickBizBtn.setOnClickListener(v -> launchContactPicker(true));
-        addManualBtn.setOnClickListener(v -> showContactEditorDialog(null, "", "", false));
-
-        waPickRow.addView(pickWaBtn);
-        waPickRow.addView(pickBizBtn);
-        waPickRow.addView(addManualBtn);
-        waCard.addView(waPickRow);
-
-        // List existing WhatsApp & WA Business contacts with clear visual badges
         List<WhatsAppContact> waContacts = prefs.getWhatsAppContacts();
+        if (prefs.isWaSortByFrequency()) {
+            Collections.sort(waContacts, (a, b) -> Integer.compare(b.shareCount, a.shareCount));
+        }
         if (waContacts.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("No contacts added yet. WhatsApp contacts show a green [WA] badge; WhatsApp Business contacts show an amber [B] badge.");
+            empty.setText("No chats synced yet. Once Notification Access is enabled, active and incoming WhatsApp & WA Business chats and groups appear here automatically.");
             empty.setTextColor(UiHelper.TEXT_SECONDARY);
             empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            empty.setPadding(0, UiHelper.dp(this, 10), 0, UiHelper.dp(this, 4));
+            empty.setPadding(0, UiHelper.dp(this, 4), 0, UiHelper.dp(this, 4));
             waCard.addView(empty);
         } else {
             for (int i = 0; i < waContacts.size(); i++) {
@@ -167,7 +286,7 @@ public class MainActivity extends Activity {
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(0, UiHelper.dp(this, 8), 0, UiHelper.dp(this, 4));
+                row.setPadding(0, UiHelper.dp(this, 6), 0, UiHelper.dp(this, 4));
 
                 LinearLayout info = new LinearLayout(this);
                 info.setOrientation(LinearLayout.VERTICAL);
@@ -185,30 +304,19 @@ public class MainActivity extends Activity {
                 nameLine.addView(badge);
 
                 TextView nm = new TextView(this);
-                nm.setText(c.name);
+                nm.setText(c.name + (c.isGroup ? " [Group]" : ""));
                 nm.setTextColor(UiHelper.TEXT_PRIMARY);
                 nm.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
                 nameLine.addView(nm);
                 info.addView(nameLine);
 
                 TextView ph = new TextView(this);
-                ph.setText("+" + c.getCleanDigits() + " · " + c.shareCount + " shares");
+                ph.setText((c.isGroup ? "Group" : "Direct chat") + " · activity " + c.shareCount);
                 ph.setTextColor(UiHelper.TEXT_SECONDARY);
-                ph.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                ph.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
                 ph.setPadding(0, UiHelper.dp(this, 2), 0, 0);
                 info.addView(ph);
-                info.setOnClickListener(v -> showContactEditorDialog(c, c.name, c.phone, c.useBusiness));
                 row.addView(info);
-
-                if (idx > 0) {
-                    TextView up = makeSmallAction("▲", UiHelper.TEXT_PRIMARY);
-                    up.setOnClickListener(v -> {
-                        Collections.swap(waContacts, idx, idx - 1);
-                        prefs.saveWhatsAppContacts(waContacts);
-                        buildUi();
-                    });
-                    row.addView(up);
-                }
 
                 TextView del = makeSmallAction("✕", UiHelper.DANGER_RED);
                 del.setOnClickListener(v -> {
@@ -220,15 +328,24 @@ public class MainActivity extends Activity {
 
                 waCard.addView(row);
             }
+
+            TextView clearWaBtn = UiHelper.makeChipButton(this, "Clear Synced Chats & Groups", UiHelper.BG_ELEVATED, UiHelper.TEXT_SECONDARY);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            clp.topMargin = UiHelper.dp(this, 8);
+            clearWaBtn.setLayoutParams(clp);
+            clearWaBtn.setOnClickListener(v -> {
+                prefs.saveWhatsAppContacts(new ArrayList<>());
+                buildUi();
+            });
+            waCard.addView(clearWaBtn);
         }
 
         waCard.addView(UiHelper.makeDivider(this));
-        waCard.addView(makeSwitchRow("Auto-sort contacts by most frequent", prefs.isWaSortByFrequency(),
+        waCard.addView(makeSwitchRow("Auto-sort by most frequent", prefs.isWaSortByFrequency(),
                 checked -> prefs.setWaSortByFrequency(checked)));
-        waCard.addView(makeSwitchRow("WhatsApp bar at bottom (thumb zone)", prefs.getWaBarPosition() == Prefs.WA_POS_BOTTOM,
-                checked -> prefs.setWaBarPosition(checked ? Prefs.WA_POS_BOTTOM : Prefs.WA_POS_TOP)));
-        waCard.addView(makeSwitchRow("Use direct wa.me link for text shares", prefs.isWaTextUseLink(),
-                checked -> prefs.setWaTextUseLink(checked)));
+        waCard.addView(makeSwitchRow("WhatsApp / WA Biz bar above 3-row menu", prefs.getWaBarPosition() == Prefs.WA_POS_TOP,
+                checked -> prefs.setWaBarPosition(checked ? Prefs.WA_POS_TOP : Prefs.WA_POS_BOTTOM)));
         root.addView(waCard);
 
         // Layout & Thumb Ergonomics Card
@@ -241,8 +358,8 @@ public class MainActivity extends Activity {
                 val -> prefs.setGridColumns(val)));
         layoutCard.addView(makeSliderRow("Icon Spacing", prefs.getIconSpacingDp(), 4, 20, "dp",
                 val -> prefs.setIconSpacingDp(val)));
-        layoutCard.addView(makeSliderRow("Max Sheet Height", prefs.getSheetHeightPercent(), 35, 80, "%",
-                val -> prefs.setSheetHeightPercent(val)));
+        layoutCard.addView(makeSliderRow("Initial Rows (Pull Up for Full)", prefs.getCollapsedRows(), 2, 6, " rows",
+                val -> prefs.setCollapsedRows(val)));
         layoutCard.addView(makeSliderRow("Bottom Thumb Lift", prefs.getBottomOffsetDp(), 0, 64, "dp",
                 val -> prefs.setBottomOffsetDp(val)));
 
@@ -311,16 +428,6 @@ public class MainActivity extends Activity {
 
         scroll.addView(root);
         setContentView(scroll);
-    }
-
-    private void launchContactPicker(boolean isBusiness) {
-        pendingPickIsBusiness = isBusiness;
-        try {
-            Intent pick = new Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI);
-            startActivityForResult(pick, REQ_PICK_CONTACT);
-        } catch (Exception e) {
-            Toast.makeText(this, "Contacts picker unavailable; use Manual", Toast.LENGTH_SHORT).show();
-        }
     }
 
     private TextView makeSmallAction(String text, int color) {
@@ -401,94 +508,6 @@ public class MainActivity extends Activity {
         return row;
     }
 
-    private void showContactEditorDialog(WhatsAppContact existing, String initName, String initPhone, boolean initBusiness) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        int p = UiHelper.dp(this, 18);
-        box.setPadding(p, p, p, p);
-
-        // App selector pills: WhatsApp vs WhatsApp Business
-        final boolean[] isBiz = new boolean[]{initBusiness};
-        LinearLayout appToggleRow = new LinearLayout(this);
-        appToggleRow.setOrientation(LinearLayout.HORIZONTAL);
-        appToggleRow.setPadding(0, 0, 0, UiHelper.dp(this, 12));
-
-        TextView waOpt = UiHelper.makeChipButton(this, "WhatsApp", UiHelper.BG_ELEVATED, UiHelper.TEXT_SECONDARY);
-        TextView bizOpt = UiHelper.makeChipButton(this, "WA Business", UiHelper.BG_ELEVATED, UiHelper.TEXT_SECONDARY);
-        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lp1.rightMargin = UiHelper.dp(this, 6);
-        waOpt.setLayoutParams(lp1);
-        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lp2.leftMargin = UiHelper.dp(this, 6);
-        bizOpt.setLayoutParams(lp2);
-
-        Runnable refreshToggle = () -> {
-            if (isBiz[0]) {
-                bizOpt.setBackground(UiHelper.roundRect(UiHelper.WA_BIZ_AMBER, 16, UiHelper.WA_BIZ_AMBER, 1, this));
-                bizOpt.setTextColor(Color.parseColor("#121212"));
-                waOpt.setBackground(UiHelper.roundRect(UiHelper.BG_ELEVATED, 16, UiHelper.BORDER_SUBTLE, 1, this));
-                waOpt.setTextColor(UiHelper.TEXT_SECONDARY);
-            } else {
-                waOpt.setBackground(UiHelper.roundRect(UiHelper.WA_GREEN, 16, UiHelper.WA_GREEN, 1, this));
-                waOpt.setTextColor(Color.parseColor("#121212"));
-                bizOpt.setBackground(UiHelper.roundRect(UiHelper.BG_ELEVATED, 16, UiHelper.BORDER_SUBTLE, 1, this));
-                bizOpt.setTextColor(UiHelper.TEXT_SECONDARY);
-            }
-        };
-        waOpt.setOnClickListener(v -> { isBiz[0] = false; refreshToggle.run(); });
-        bizOpt.setOnClickListener(v -> { isBiz[0] = true; refreshToggle.run(); });
-        refreshToggle.run();
-
-        appToggleRow.addView(waOpt);
-        appToggleRow.addView(bizOpt);
-        box.addView(appToggleRow);
-
-        EditText nameEt = new EditText(this);
-        nameEt.setHint("Contact name");
-        nameEt.setText(initName);
-        nameEt.setTextColor(UiHelper.TEXT_PRIMARY);
-        nameEt.setHintTextColor(UiHelper.TEXT_SECONDARY);
-        box.addView(nameEt);
-
-        EditText phoneEt = new EditText(this);
-        phoneEt.setHint("Phone with country code (e.g. 94771234567)");
-        phoneEt.setInputType(InputType.TYPE_CLASS_PHONE);
-        phoneEt.setText(initPhone);
-        phoneEt.setTextColor(UiHelper.TEXT_PRIMARY);
-        phoneEt.setHintTextColor(UiHelper.TEXT_SECONDARY);
-        box.addView(phoneEt);
-
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(existing == null ? "Add Direct Contact" : "Edit Direct Contact")
-                .setView(box)
-                .setPositiveButton("Save", (d, w) -> {
-                    String n = nameEt.getText().toString().trim();
-                    String ph = phoneEt.getText().toString().trim();
-                    if (n.isEmpty() || ph.isEmpty()) {
-                        Toast.makeText(this, "Name and phone number are required", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    List<WhatsAppContact> list = prefs.getWhatsAppContacts();
-                    if (existing != null) {
-                        for (WhatsAppContact item : list) {
-                            if (item.id.equals(existing.id)) {
-                                item.name = n;
-                                item.phone = ph;
-                                item.useBusiness = isBiz[0];
-                                break;
-                            }
-                        }
-                    } else {
-                        list.add(new WhatsAppContact(
-                                String.valueOf(System.currentTimeMillis()), n, ph, isBiz[0], 0));
-                    }
-                    prefs.saveWhatsAppContacts(list);
-                    buildUi();
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
-    }
-
     private void showHexColorDialog() {
         EditText et = new EditText(this);
         et.setHint("#0D9488");
@@ -517,20 +536,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_PICK_CONTACT && resultCode == RESULT_OK && data != null && data.getData() != null) {
-            Uri uri = data.getData();
-            String[] proj = new String[]{
-                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                    ContactsContract.CommonDataKinds.Phone.NUMBER
-            };
-            try (Cursor c = getContentResolver().query(uri, proj, null, null, null)) {
-                if (c != null && c.moveToFirst()) {
-                    String name = c.getString(0);
-                    String number = c.getString(1);
-                    showContactEditorDialog(null, name != null ? name : "", number != null ? number : "", pendingPickIsBusiness);
-                }
-            } catch (Exception e) {
-                Toast.makeText(this, "Could not read contact: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        if (requestCode == REQ_ROLE_BROWSER) {
+            buildUi();
+            if (isDefaultLinkOpener()) {
+                Toast.makeText(this, "ThumbShare set as your default Open With menu!", Toast.LENGTH_SHORT).show();
             }
         }
     }

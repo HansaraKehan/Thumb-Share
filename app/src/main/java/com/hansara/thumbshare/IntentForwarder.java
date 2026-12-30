@@ -168,9 +168,10 @@ public class IntentForwarder {
     }
 
     public static boolean shareToWhatsAppContact(Context ctx, Intent sourceIntent, WhatsAppContact contact, Prefs prefs, boolean useBusinessOverride) {
+        String effectiveJid = contact.getJid();
         String digits = contact.getCleanDigits();
-        if (digits.isEmpty()) {
-            Toast.makeText(ctx, "Invalid phone number for " + contact.name, Toast.LENGTH_SHORT).show();
+        if (effectiveJid.isEmpty()) {
+            Toast.makeText(ctx, "Missing WhatsApp JID or phone number for " + contact.name, Toast.LENGTH_SHORT).show();
             return false;
         }
 
@@ -183,8 +184,9 @@ public class IntentForwarder {
             text = sourceIntent.getData().toString();
         }
 
-        // For pure text/URL shares, wa.me direct intent pinned strictly to waPkg opens the exact chat reliably
-        if (!hasStream && text != null && prefs.isWaTextUseLink()) {
+        // For 1:1 pure text/URL shares (not groups), wa.me direct intent pinned to waPkg is super reliable
+        boolean isGroupTarget = contact.isGroup || effectiveJid.endsWith("@g.us");
+        if (!isGroupTarget && !hasStream && text != null && !digits.isEmpty() && prefs.isWaTextUseLink()) {
             try {
                 Uri uri = Uri.parse("https://api.whatsapp.com/send?phone=" + digits + "&text=" + Uri.encode(text));
                 Intent waLink = new Intent(Intent.ACTION_VIEW, uri);
@@ -198,7 +200,7 @@ public class IntentForwarder {
             }
         }
 
-        // For media/files or JID mode, pass WhatsApp's jid extra directly to the chosen package
+        // Direct JID share — works for WhatsApp Groups (@g.us), 1:1 contacts (@s.whatsapp.net), text, images, videos & files
         try {
             Intent waIntent = new Intent(Intent.ACTION_SEND_MULTIPLE.equals(action)
                     ? Intent.ACTION_SEND_MULTIPLE : Intent.ACTION_SEND);
@@ -214,7 +216,7 @@ public class IntentForwarder {
             if (text != null && !waIntent.hasExtra(Intent.EXTRA_TEXT)) {
                 waIntent.putExtra(Intent.EXTRA_TEXT, text);
             }
-            waIntent.putExtra("jid", contact.getJid());
+            waIntent.putExtra("jid", effectiveJid);
             if (sourceIntent.getClipData() != null) {
                 waIntent.setClipData(sourceIntent.getClipData());
             }
@@ -227,6 +229,37 @@ public class IntentForwarder {
             return false;
         } catch (Exception e) {
             Toast.makeText(ctx, "Direct share failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            return false;
+        }
+    }
+
+    public static boolean shareToWhatsAppApp(Context ctx, Intent sourceIntent, boolean useBusiness) {
+        String waPkg = useBusiness ? PKG_WHATSAPP_BUSINESS : PKG_WHATSAPP;
+        String appName = useBusiness ? "WhatsApp Business" : "WhatsApp";
+        try {
+            String action = sourceIntent != null && Intent.ACTION_SEND_MULTIPLE.equals(sourceIntent.getAction())
+                    ? Intent.ACTION_SEND_MULTIPLE : Intent.ACTION_SEND;
+            Intent waIntent = new Intent(action);
+            waIntent.setPackage(waPkg);
+            if (sourceIntent != null && sourceIntent.getType() != null) {
+                waIntent.setType(sourceIntent.getType());
+            } else {
+                waIntent.setType("text/plain");
+            }
+            if (sourceIntent != null && sourceIntent.getExtras() != null) {
+                waIntent.putExtras(sourceIntent.getExtras());
+            }
+            if (sourceIntent != null && sourceIntent.getClipData() != null) {
+                waIntent.setClipData(sourceIntent.getClipData());
+            }
+            waIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            ctx.startActivity(waIntent);
+            return true;
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(ctx, appName + " is not installed", Toast.LENGTH_SHORT).show();
+            return false;
+        } catch (Exception e) {
+            Toast.makeText(ctx, "Could not open " + appName + ": " + e.getMessage(), Toast.LENGTH_SHORT).show();
             return false;
         }
     }
