@@ -2,13 +2,11 @@ package com.hansara.thumbshare;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.role.RoleManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.util.TypedValue;
@@ -28,7 +26,6 @@ import java.util.Collections;
 import java.util.List;
 
 public class MainActivity extends Activity {
-    private static final int REQ_ROLE_BROWSER = 1002;
     private Prefs prefs;
 
     @Override
@@ -44,48 +41,30 @@ public class MainActivity extends Activity {
         buildUi();
     }
 
-    private boolean isDefaultLinkOpener() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            RoleManager rm = (RoleManager) getSystemService(ROLE_SERVICE);
-            if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_BROWSER)) {
-                return rm.isRoleHeld(RoleManager.ROLE_BROWSER);
-            }
-        }
-        Intent test = new Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"));
+    private boolean isDefaultShareChooser() {
+        Intent test = new Intent(Intent.ACTION_CHOOSER);
+        Intent inner = new Intent(Intent.ACTION_SEND);
+        inner.setType("text/plain");
+        test.putExtra(Intent.EXTRA_INTENT, inner);
         ResolveInfo ri = getPackageManager().resolveActivity(test, PackageManager.MATCH_DEFAULT_ONLY);
         return ri != null && ri.activityInfo != null && getPackageName().equals(ri.activityInfo.packageName);
     }
 
-    private void requestDefaultOpenWithMenu() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            RoleManager rm = (RoleManager) getSystemService(ROLE_SERVICE);
-            if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_BROWSER)) {
-                if (rm.isRoleHeld(RoleManager.ROLE_BROWSER)) {
-                    Toast.makeText(this, "ThumbShare is already your default Open With menu", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                try {
-                    Intent intent = rm.createRequestRoleIntent(RoleManager.ROLE_BROWSER);
-                    startActivityForResult(intent, REQ_ROLE_BROWSER);
-                    return;
-                } catch (Exception ignored) {
-                }
-            }
-        }
-        openDefaultAppsSettings();
+    private void requestDefaultShareMenu() {
+        Intent inner = new Intent(Intent.ACTION_SEND);
+        inner.setType("text/plain");
+        inner.putExtra(Intent.EXTRA_TEXT, "ThumbShare default share menu check");
+        Intent chooser = Intent.createChooser(inner, "Select ThumbShare → Always");
+        startActivity(chooser);
     }
 
-    private void openDefaultAppsSettings() {
+    private void openAppDefaultsSettings() {
         try {
-            startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
+            Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(details);
         } catch (Exception e) {
-            try {
-                Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:" + getPackageName()));
-                startActivity(details);
-            } catch (Exception ignored) {
-                Toast.makeText(this, "Open Android Settings > Apps > Default apps", Toast.LENGTH_LONG).show();
-            }
+            Toast.makeText(this, "Open Android Settings > Apps > ThumbShare > Set as default", Toast.LENGTH_LONG).show();
         }
     }
 
@@ -102,16 +81,9 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void triggerSystemShareSheet() {
-        Intent share = new Intent(Intent.ACTION_SEND);
-        share.setType("text/plain");
-        share.putExtra(Intent.EXTRA_TEXT, "Pin ThumbShare in your Share menu for 1-tap access");
-        startActivity(Intent.createChooser(share, "Select or Long-Press ThumbShare to Pin"));
-    }
-
     private void buildUi() {
         int accent = prefs.getAccentColor();
-        boolean isDefault = isDefaultLinkOpener();
+        boolean isDefault = isDefaultShareChooser();
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(UiHelper.BG_PRIMARY);
@@ -135,14 +107,14 @@ public class MainActivity extends Activity {
         subtitle.setPadding(0, UiHelper.dp(this, 2), 0, UiHelper.dp(this, 16));
         root.addView(subtitle);
 
-        // Set as Default Menu Card
+        // Set as Default Share / Chooser Menu Card (uses ACTION_CHOOSER like Sharedr)
         LinearLayout setupCard = UiHelper.makeCard(this);
-        setupCard.addView(UiHelper.makeSectionTitle(this, "Activate as Default Menu", accent));
+        setupCard.addView(UiHelper.makeSectionTitle(this, "Set as Default Share Menu", accent));
 
         TextView statusTv = new TextView(this);
         statusTv.setText(isDefault
-                ? "Open With Menu: Active (set as default link handler)"
-                : "Open With Menu: Not set yet — tap below to prompt Android to set ThumbShare as default.");
+                ? "Share Menu: Active (ThumbShare is set as your default Android chooser ✓)"
+                : "Tap below, then choose ThumbShare → Always to replace the system Share & Open With menu.");
         statusTv.setTextColor(isDefault ? UiHelper.WA_GREEN : UiHelper.TEXT_SECONDARY);
         statusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         statusTv.setPadding(0, 0, 0, UiHelper.dp(this, 10));
@@ -150,37 +122,20 @@ public class MainActivity extends Activity {
 
         TextView setDefaultBtn = UiHelper.makeChipButton(
                 this,
-                isDefault ? "Default Open With Menu Active ✓" : "Set as Default Open With Menu",
+                isDefault ? "Default Share Menu Active ✓" : "Set as Default Share Menu",
                 isDefault ? UiHelper.WA_GREEN_BG : accent,
                 isDefault ? UiHelper.WA_GREEN : Color.WHITE
         );
-        setDefaultBtn.setOnClickListener(v -> requestDefaultOpenWithMenu());
+        setDefaultBtn.setOnClickListener(v -> requestDefaultShareMenu());
         setupCard.addView(setDefaultBtn);
 
-        LinearLayout sysRow = new LinearLayout(this);
-        sysRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(
+        TextView appDefaultsBtn = UiHelper.makeChipButton(this, "Manage App Defaults (Clear / Reset)", UiHelper.BG_ELEVATED, UiHelper.TEXT_SECONDARY);
+        LinearLayout.LayoutParams adBtnLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        srLp.topMargin = UiHelper.dp(this, 8);
-        sysRow.setLayoutParams(srLp);
-
-        TextView pinShareBtn = UiHelper.makeChipButton(this, "Pin in Share Menu", UiHelper.BG_ELEVATED, UiHelper.TEXT_PRIMARY);
-        TextView sysDefaultBtn = UiHelper.makeChipButton(this, "System Defaults", UiHelper.BG_ELEVATED, UiHelper.TEXT_SECONDARY);
-
-        LinearLayout.LayoutParams sLp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        sLp1.rightMargin = UiHelper.dp(this, 6);
-        pinShareBtn.setLayoutParams(sLp1);
-
-        LinearLayout.LayoutParams sLp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        sLp2.leftMargin = UiHelper.dp(this, 6);
-        sysDefaultBtn.setLayoutParams(sLp2);
-
-        pinShareBtn.setOnClickListener(v -> triggerSystemShareSheet());
-        sysDefaultBtn.setOnClickListener(v -> openDefaultAppsSettings());
-
-        sysRow.addView(pinShareBtn);
-        sysRow.addView(sysDefaultBtn);
-        setupCard.addView(sysRow);
+        adBtnLp.topMargin = UiHelper.dp(this, 8);
+        appDefaultsBtn.setLayoutParams(adBtnLp);
+        appDefaultsBtn.setOnClickListener(v -> openAppDefaultsSettings());
+        setupCard.addView(appDefaultsBtn);
         root.addView(setupCard);
 
         // Quick Test & Arrange Actions
@@ -533,14 +488,4 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_ROLE_BROWSER) {
-            buildUi();
-            if (isDefaultLinkOpener()) {
-                Toast.makeText(this, "ThumbShare set as your default Open With menu!", Toast.LENGTH_SHORT).show();
-            }
-        }
-    }
 }

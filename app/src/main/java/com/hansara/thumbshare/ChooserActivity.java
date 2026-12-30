@@ -2,11 +2,12 @@ package com.hansara.thumbshare;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.Context;
 import android.content.Intent;
-import android.graphics.Color;
-import java.io.File;
-import android.graphics.BitmapFactory;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -17,7 +18,9 @@ import android.transition.AutoTransition;
 import android.transition.TransitionManager;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
+import android.view.DragEvent;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -31,6 +34,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -51,12 +55,16 @@ public class ChooserActivity extends Activity {
     private Handler mainHandler;
 
     private FrameLayout rootLayout;
-    private LinearLayout sheet;
+    private DraggableSheetLayout sheet;
 
-    // Share mode: vertical 3-row grid that pulls up to stick to top
+    // Live drag-and-drop action bar (Pin / Hide drop targets shown while dragging an icon)
+    private LinearLayout dragDropBar;
+    private TextView dropPinZone;
+    private TextView dropHideZone;
+
+    // Share mode: vertical 3-row grid that pulls up from ANYWHERE on the sheet to stick to top
     private ScrollView gridScrollView;
     private GridLayout appGrid;
-    private TextView expandToggleBtn;
 
     // Open With mode: non-expanding horizontal paged sets
     private HorizontalScrollView openPagerScroll;
@@ -77,9 +85,106 @@ public class ChooserActivity extends Activity {
     private TextView alwaysBtn;
     private List<TargetApp> currentTargets = new ArrayList<>();
 
-    // Drag gesture tracking (Share mode expand/collapse, Open With swipe-down dismiss)
-    private float dragStartY;
-    private boolean dragHandled;
+    /**
+     * Custom sheet container that intercepts vertical swipe-up / swipe-down anywhere
+     * on the menu (including the middle of the 3-row icon grid) without breaking
+     * taps, long-press drag-and-drop, or horizontal scrolling.
+     */
+    private class DraggableSheetLayout extends LinearLayout {
+        private float downX;
+        private float downY;
+        private boolean interceptingVertical = false;
+
+        public DraggableSheetLayout(Context context) {
+            super(context);
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent ev) {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = ev.getRawX();
+                    downY = ev.getRawY();
+                    interceptingVertical = false;
+                    return false;
+
+                case MotionEvent.ACTION_MOVE:
+                    float dx = ev.getRawX() - downX;
+                    float dy = ev.getRawY() - downY;
+                    boolean verticalDominant = Math.abs(dy) > touchSlop && Math.abs(dy) > Math.abs(dx) * 1.25f;
+                    if (!verticalDominant) return false;
+
+                    if (isShareMode) {
+                        if (!isExpanded) {
+                            // Collapsed 3-row Share menu: swipe UP anywhere -> expand; swipe DOWN -> dismiss
+                            interceptingVertical = true;
+                            return true;
+                        } else {
+                            // Expanded Share menu: swipe DOWN only when grid is scrolled to the very top
+                            boolean atTop = (gridScrollView == null || gridScrollView.getScrollY() <= 0);
+                            if (dy > touchSlop && atTop) {
+                                interceptingVertical = true;
+                                return true;
+                            }
+                        }
+                    } else {
+                        // Open With mode: never expands; swipe DOWN anywhere -> dismiss
+                        if (dy > touchSlop) {
+                            interceptingVertical = true;
+                            return true;
+                        }
+                    }
+                    return false;
+
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    interceptingVertical = false;
+                    return false;
+            }
+            return super.onInterceptTouchEvent(ev);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            if (!interceptingVertical) {
+                return true; // Consume stray taps inside sheet so scrim doesn't dismiss
+            }
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_MOVE:
+                    float dy = ev.getRawY() - downY;
+                    if (isShareMode && !isExpanded) {
+                        setTranslationY(Math.max(-UiHelper.dp(ChooserActivity.this, 80), dy));
+                    } else {
+                        setTranslationY(Math.max(0f, dy));
+                    }
+                    return true;
+
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    float totalDy = ev.getRawY() - downY;
+                    interceptingVertical = false;
+                    animate().translationY(0f).setDuration(140).start();
+
+                    int expandThreshold = UiHelper.dp(ChooserActivity.this, 36);
+                    int dismissThreshold = UiHelper.dp(ChooserActivity.this, 64);
+                    if (isShareMode) {
+                        if (!isExpanded && totalDy < -expandThreshold) {
+                            setExpanded(true);
+                        } else if (isExpanded && totalDy > expandThreshold) {
+                            setExpanded(false);
+                        } else if (!isExpanded && totalDy > dismissThreshold) {
+                            finishClean();
+                        }
+                    } else {
+                        if (totalDy > dismissThreshold) {
+                            finishClean();
+                        }
+                    }
+                    return true;
+            }
+            return true;
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -93,12 +198,28 @@ public class ChooserActivity extends Activity {
             return;
         }
 
+        // Unwrap android.intent.action.CHOOSER (used by Android apps calling Intent.createChooser)
+        if (Intent.ACTION_CHOOSER.equals(incomingIntent.getAction())) {
+            Intent inner = incomingIntent.getParcelableExtra(Intent.EXTRA_INTENT);
+            if (inner == null) {
+                finishClean();
+                return;
+            }
+            if (inner.getClipData() == null && incomingIntent.getClipData() != null) {
+                inner.setClipData(incomingIntent.getClipData());
+            }
+            if (incomingIntent.getBooleanExtra("thumbshare_force_chooser", false)) {
+                inner.putExtra("thumbshare_force_chooser", true);
+            }
+            incomingIntent = inner;
+        }
+
         isShareMode = IntentForwarder.isShareIntent(incomingIntent);
         boolean forceChooser = incomingIntent.getBooleanExtra("thumbshare_force_chooser", false);
 
         // If Open With has a remembered "Always" default, forward immediately
         if (!isShareMode && !forceChooser) {
-            String typeKey = IntentForwarder.getOpenTypeKey(incomingIntent);
+            String typeKey = IntentForwarder.getOpenTypeKey(this, incomingIntent);
             Map<String, String> defaults = prefs.getOpenDefaults();
             String savedComp = defaults.get(typeKey);
             if (savedComp != null && savedComp.contains("/")) {
@@ -126,7 +247,7 @@ public class ChooserActivity extends Activity {
         rootLayout.setOnClickListener(v -> finishClean());
 
         // Bottom sheet container anchored to thumb zone
-        sheet = new LinearLayout(this);
+        sheet = new DraggableSheetLayout(this);
         sheet.setOrientation(LinearLayout.VERTICAL);
         sheet.setBackground(UiHelper.sheetBg(this, UiHelper.BG_SURFACE, 22));
         sheet.setClickable(true);
@@ -134,10 +255,7 @@ public class ChooserActivity extends Activity {
         int padV = UiHelper.dp(this, 10);
         sheet.setPadding(padH, padV, padH, padV);
 
-        // Draggable top area: handle + header
-        LinearLayout dragHeaderZone = new LinearLayout(this);
-        dragHeaderZone.setOrientation(LinearLayout.VERTICAL);
-
+        // Minimal drag handle bar (no Full / Customize clutter buttons)
         View handle = new View(this);
         handle.setBackground(UiHelper.roundRect(Color.parseColor("#555555"), 4, 0, 0, this));
         LinearLayout.LayoutParams handleLp = new LinearLayout.LayoutParams(
@@ -146,24 +264,19 @@ public class ChooserActivity extends Activity {
         handleLp.topMargin = UiHelper.dp(this, 2);
         handleLp.bottomMargin = UiHelper.dp(this, 8);
         handle.setLayoutParams(handleLp);
-        dragHeaderZone.addView(handle);
+        sheet.addView(handle);
 
-        // Compact header: Mode + Intent summary + (Expand button in Share mode only) + Customize
+        // Clean minimal header: Mode + Intent summary only
         LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setOrientation(LinearLayout.VERTICAL);
         header.setPadding(UiHelper.dp(this, 2), 0, UiHelper.dp(this, 2), UiHelper.dp(this, 8));
-
-        LinearLayout titleCol = new LinearLayout(this);
-        titleCol.setOrientation(LinearLayout.VERTICAL);
-        titleCol.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView modeBadge = new TextView(this);
         modeBadge.setText(isShareMode ? "SHARE" : "OPEN WITH");
         modeBadge.setTextColor(accent);
         modeBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         modeBadge.setLetterSpacing(0.1f);
-        titleCol.addView(modeBadge);
+        header.addView(modeBadge);
 
         TextView descTv = new TextView(this);
         descTv.setText(IntentForwarder.describeIntent(incomingIntent));
@@ -171,38 +284,15 @@ public class ChooserActivity extends Activity {
         descTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         descTv.setMaxLines(1);
         descTv.setEllipsize(TextUtils.TruncateAt.END);
-        titleCol.addView(descTv);
-        header.addView(titleCol);
+        header.addView(descTv);
+        sheet.addView(header);
 
-        // Only Share mode expands to top; Open With stays compact and scrolls horizontally as sets
-        if (isShareMode) {
-            expandToggleBtn = UiHelper.makeChipButton(this, "▲ Full", UiHelper.BG_ELEVATED, UiHelper.TEXT_PRIMARY);
-            expandToggleBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-            expandToggleBtn.setPadding(UiHelper.dp(this, 10), UiHelper.dp(this, 6), UiHelper.dp(this, 10), UiHelper.dp(this, 6));
-            LinearLayout.LayoutParams expLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            expLp.rightMargin = UiHelper.dp(this, 6);
-            expandToggleBtn.setLayoutParams(expLp);
-            expandToggleBtn.setOnClickListener(v -> setExpanded(!isExpanded));
-            header.addView(expandToggleBtn);
-        }
+        // Hidden-by-default Drop Action Bar shown while long-press dragging an app icon
+        dragDropBar = buildDragDropBar(accent);
+        dragDropBar.setVisibility(View.GONE);
+        sheet.addView(dragDropBar);
 
-        TextView settingsBtn = UiHelper.makeChipButton(this, "Customize", UiHelper.BG_ELEVATED, UiHelper.TEXT_SECONDARY);
-        settingsBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        settingsBtn.setPadding(UiHelper.dp(this, 10), UiHelper.dp(this, 6), UiHelper.dp(this, 10), UiHelper.dp(this, 6));
-        settingsBtn.setOnClickListener(v -> {
-            Intent i = new Intent(this, MainActivity.class);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
-            finishClean();
-        });
-        header.addView(settingsBtn);
-        dragHeaderZone.addView(header);
-
-        attachSheetDragListener(dragHeaderZone);
-        sheet.addView(dragHeaderZone);
-
-        // WhatsApp & WA Business frequent contacts bar (top position option, Share mode)
+        // WhatsApp & WA Business frequent contacts/groups bar (top position default)
         waContainer = buildWhatsAppStrip();
         if (prefs.getWaBarPosition() == Prefs.WA_POS_TOP && waContainer != null) {
             sheet.addView(waContainer);
@@ -254,7 +344,7 @@ public class ChooserActivity extends Activity {
             sheet.addView(modeRow);
         }
 
-        // Bottom-positioned WhatsApp & WA Business strip (default: closest to thumb)
+        // Optional bottom WhatsApp strip if user switched it to bottom in settings
         if (prefs.getWaBarPosition() == Prefs.WA_POS_BOTTOM && waContainer != null) {
             sheet.addView(UiHelper.makeDivider(this));
             sheet.addView(waContainer);
@@ -265,51 +355,95 @@ public class ChooserActivity extends Activity {
         setContentView(rootLayout);
     }
 
-    private void buildShareGridSection() {
-        gridScrollView = new ScrollView(this) {
-            private float startY;
-            private boolean interceptPull;
+    private LinearLayout buildDragDropBar(int accent) {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER);
+        bar.setPadding(0, UiHelper.dp(this, 2), 0, UiHelper.dp(this, 8));
 
-            @Override
-            public boolean onInterceptTouchEvent(MotionEvent ev) {
-                switch (ev.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        startY = ev.getRawY();
-                        interceptPull = false;
-                        break;
-                    case MotionEvent.ACTION_MOVE:
-                        float dy = ev.getRawY() - startY;
-                        if (!isExpanded && dy < -UiHelper.dp(ChooserActivity.this, 28)) {
-                            interceptPull = true;
-                            return true;
-                        }
-                        if (isExpanded && getScrollY() == 0 && dy > UiHelper.dp(ChooserActivity.this, 48)) {
-                            interceptPull = true;
-                            return true;
-                        }
-                        break;
-                }
-                return super.onInterceptTouchEvent(ev);
-            }
+        dropPinZone = UiHelper.makeChipButton(this, "★ Drop here to Pin / Unpin", UiHelper.BG_ELEVATED, accent);
+        dropHideZone = UiHelper.makeChipButton(this, "✕ Drop here to Hide", UiHelper.BG_ELEVATED, UiHelper.DANGER_RED);
 
-            @Override
-            public boolean onTouchEvent(MotionEvent ev) {
-                if (interceptPull) {
-                    if (ev.getActionMasked() == MotionEvent.ACTION_UP
-                            || ev.getActionMasked() == MotionEvent.ACTION_CANCEL) {
-                        float dy = ev.getRawY() - startY;
-                        interceptPull = false;
-                        if (!isExpanded && dy < -UiHelper.dp(ChooserActivity.this, 28)) {
-                            setExpanded(true);
-                        } else if (isExpanded && dy > UiHelper.dp(ChooserActivity.this, 48)) {
-                            setExpanded(false);
+        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        pLp.rightMargin = UiHelper.dp(this, 6);
+        dropPinZone.setLayoutParams(pLp);
+
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        hLp.leftMargin = UiHelper.dp(this, 6);
+        dropHideZone.setLayoutParams(hLp);
+
+        dropPinZone.setOnDragListener((v, event) -> {
+            switch (event.getAction()) {
+                case DragEvent.ACTION_DRAG_STARTED:
+                    return true;
+                case DragEvent.ACTION_DRAG_ENTERED:
+                    dropPinZone.setBackground(UiHelper.roundRect(accent, 18, accent, 2, this));
+                    dropPinZone.setTextColor(Color.WHITE);
+                    return true;
+                case DragEvent.ACTION_DRAG_EXITED:
+                case DragEvent.ACTION_DRAG_ENDED:
+                    dropPinZone.setBackground(UiHelper.roundRect(UiHelper.BG_ELEVATED, 18, UiHelper.BORDER_SUBTLE, 1, this));
+                    dropPinZone.setTextColor(accent);
+                    return true;
+                case DragEvent.ACTION_DROP:
+                    Object state = event.getLocalState();
+                    if (state instanceof TargetApp) {
+                        TargetApp dragged = (TargetApp) state;
+                        Set<String> pinned = prefs.getPinnedApps(isShareMode);
+                        if (dragged.pinned) {
+                            pinned.remove(dragged.getKey());
+                            Toast.makeText(this, "Unpinned " + dragged.label, Toast.LENGTH_SHORT).show();
+                        } else {
+                            pinned.add(dragged.getKey());
+                            Toast.makeText(this, "Pinned " + dragged.label + " to top", Toast.LENGTH_SHORT).show();
                         }
+                        prefs.setPinnedApps(isShareMode, pinned);
+                        loadTargetsAsync();
                     }
                     return true;
-                }
-                if (!isExpanded) {
+            }
+            return false;
+        });
+
+        dropHideZone.setOnDragListener((v, event) -> {
+            switch (event.getAction()) {
+                case DragEvent.ACTION_DRAG_STARTED:
                     return true;
-                }
+                case DragEvent.ACTION_DRAG_ENTERED:
+                    dropHideZone.setBackground(UiHelper.roundRect(UiHelper.DANGER_RED, 18, UiHelper.DANGER_RED, 2, this));
+                    dropHideZone.setTextColor(Color.WHITE);
+                    return true;
+                case DragEvent.ACTION_DRAG_EXITED:
+                case DragEvent.ACTION_DRAG_ENDED:
+                    dropHideZone.setBackground(UiHelper.roundRect(UiHelper.BG_ELEVATED, 18, UiHelper.BORDER_SUBTLE, 1, this));
+                    dropHideZone.setTextColor(UiHelper.DANGER_RED);
+                    return true;
+                case DragEvent.ACTION_DROP:
+                    Object state = event.getLocalState();
+                    if (state instanceof TargetApp) {
+                        TargetApp dragged = (TargetApp) state;
+                        Set<String> hidden = prefs.getHiddenApps(isShareMode);
+                        hidden.add(dragged.getKey());
+                        prefs.setHiddenApps(isShareMode, hidden);
+                        Toast.makeText(this, "Hidden " + dragged.label, Toast.LENGTH_SHORT).show();
+                        loadTargetsAsync();
+                    }
+                    return true;
+            }
+            return false;
+        });
+
+        bar.addView(dropPinZone);
+        bar.addView(dropHideZone);
+        return bar;
+    }
+
+    private void buildShareGridSection() {
+        gridScrollView = new ScrollView(this) {
+            @Override
+            public boolean onTouchEvent(MotionEvent ev) {
+                // In collapsed 3-row mode, disable internal scroll so upward swipe from middle expands cleanly
+                if (!isExpanded) return false;
                 return super.onTouchEvent(ev);
             }
         };
@@ -341,7 +475,6 @@ public class ChooserActivity extends Activity {
         openPagesContainer.setOrientation(LinearLayout.HORIZONTAL);
         openPagerScroll.addView(openPagesContainer);
 
-        // Snap cleanly to horizontal sets on finger release
         openPagerScroll.setOnTouchListener((v, event) -> {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
@@ -371,7 +504,6 @@ public class ChooserActivity extends Activity {
 
         sheet.addView(openPagerScroll);
 
-        // Page indicator dots for horizontal sets
         pageDotsRow = new LinearLayout(this);
         pageDotsRow.setOrientation(LinearLayout.HORIZONTAL);
         pageDotsRow.setGravity(Gravity.CENTER);
@@ -412,52 +544,6 @@ public class ChooserActivity extends Activity {
         }
     }
 
-    private void attachSheetDragListener(View dragZone) {
-        dragZone.setOnTouchListener((v, event) -> {
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    dragStartY = event.getRawY();
-                    dragHandled = false;
-                    return true;
-                case MotionEvent.ACTION_MOVE:
-                    float dy = event.getRawY() - dragStartY;
-                    if (Math.abs(dy) > touchSlop) {
-                        dragHandled = true;
-                    }
-                    if (isShareMode && !isExpanded) {
-                        sheet.setTranslationY(Math.max(-UiHelper.dp(this, 72), dy));
-                    } else {
-                        // In Open With mode (never expands) or Expanded Share mode, allow downward drag only
-                        sheet.setTranslationY(Math.max(0f, dy));
-                    }
-                    return true;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    float totalDy = event.getRawY() - dragStartY;
-                    sheet.animate().translationY(0f).setDuration(140).start();
-                    int threshold = UiHelper.dp(this, 36);
-                    if (isShareMode) {
-                        if (!dragHandled) {
-                            setExpanded(!isExpanded);
-                        } else if (!isExpanded && totalDy < -threshold) {
-                            setExpanded(true);
-                        } else if (isExpanded && totalDy > threshold) {
-                            setExpanded(false);
-                        } else if (!isExpanded && totalDy > UiHelper.dp(this, 64)) {
-                            finishClean();
-                        }
-                    } else {
-                        // Open With: swipe down dismisses; never expands
-                        if (totalDy > UiHelper.dp(this, 56)) {
-                            finishClean();
-                        }
-                    }
-                    return true;
-            }
-            return false;
-        });
-    }
-
     private void setExpanded(boolean expanded) {
         if (!isShareMode) return;
         if (this.isExpanded == expanded) return;
@@ -480,7 +566,6 @@ public class ChooserActivity extends Activity {
             fullLp.gravity = Gravity.TOP;
             sheet.setLayoutParams(fullLp);
             sheet.setBackground(UiHelper.sheetBg(this, UiHelper.BG_SURFACE, 14));
-            if (expandToggleBtn != null) expandToggleBtn.setText("▼ 3 Rows");
 
             if (gridScrollView != null) {
                 gridScrollView.setLayoutParams(new LinearLayout.LayoutParams(
@@ -506,7 +591,6 @@ public class ChooserActivity extends Activity {
             }
             sheet.setLayoutParams(colLp);
             sheet.setBackground(UiHelper.sheetBg(this, UiHelper.BG_SURFACE, 22));
-            if (expandToggleBtn != null) expandToggleBtn.setText("▲ Full");
 
             if (gridScrollView != null) {
                 gridScrollView.scrollTo(0, 0);
@@ -674,7 +758,6 @@ public class ChooserActivity extends Activity {
         int avatarSize = UiHelper.dp(this, Math.max(42, Math.min(54, prefs.getIconSizeDp())));
         int itemPad = UiHelper.dp(this, 6);
 
-        // 1. Saved frequent contacts (filtered by All / WA / WA Biz)
         List<WhatsAppContact> contacts = prefs.getWhatsAppContacts();
         if (prefs.isWaSortByFrequency()) {
             Collections.sort(contacts, (a, b) -> Integer.compare(b.shareCount, a.shareCount));
@@ -685,7 +768,6 @@ public class ChooserActivity extends Activity {
             waContactsRow.addView(createContactChip(c, avatarSize, itemPad));
         }
 
-        // 2. Always-visible direct WhatsApp & WhatsApp Business quick-share buttons
         if (waFilterMode == Prefs.WA_FILTER_ALL || waFilterMode == Prefs.WA_FILTER_PERSONAL) {
             waContactsRow.addView(createWhatsAppAppChip(false, avatarSize, itemPad));
         }
@@ -693,7 +775,6 @@ public class ChooserActivity extends Activity {
             waContactsRow.addView(createWhatsAppAppChip(true, avatarSize, itemPad));
         }
 
-        // 3. Show Sync shortcut only if WhatsApp notification sync isn't enabled yet
         String flat = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
         boolean synced = flat != null && flat.contains(getPackageName());
         if (!synced) {
@@ -1001,7 +1082,6 @@ public class ChooserActivity extends Activity {
 
         renderPageDots();
 
-        // Refine page widths once HorizontalScrollView finishes measuring
         openPagerScroll.post(() -> {
             int measured = openPagerScroll.getWidth();
             if (measured > 0 && Math.abs(measured - cachedPageWidth) > 4) {
@@ -1074,63 +1154,73 @@ public class ChooserActivity extends Activity {
 
         cell.setOnClickListener(v -> {
             if (!isShareMode && alwaysOpen) {
-                prefs.setOpenDefault(IntentForwarder.getOpenTypeKey(incomingIntent), app.getKey());
+                prefs.setOpenDefault(IntentForwarder.getOpenTypeKey(this, incomingIntent), app.getKey());
             }
             if (IntentForwarder.launchTarget(this, incomingIntent, app.packageName, app.activityName)) {
                 finishClean();
             }
         });
 
+        // Home-screen style long-press & drag-and-drop placement
         cell.setOnLongClickListener(v -> {
-            showQuickArrangeDialog(app, position);
+            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            ClipData clip = ClipData.newPlainText("app_key", app.getKey());
+            View.DragShadowBuilder shadow = new View.DragShadowBuilder(iconFrame);
+            v.setAlpha(0.35f);
+            dragDropBar.setVisibility(View.VISIBLE);
+            v.startDragAndDrop(clip, shadow, app, 0);
             return true;
+        });
+
+        cell.setOnDragListener((targetView, event) -> {
+            switch (event.getAction()) {
+                case DragEvent.ACTION_DRAG_STARTED:
+                    return true;
+                case DragEvent.ACTION_DRAG_ENTERED:
+                    targetView.setBackground(UiHelper.roundRect(UiHelper.BG_ELEVATED, 12, accent, 2, this));
+                    return true;
+                case DragEvent.ACTION_DRAG_EXITED:
+                    targetView.setBackground(null);
+                    return true;
+                case DragEvent.ACTION_DROP:
+                    targetView.setBackground(null);
+                    Object state = event.getLocalState();
+                    if (state instanceof TargetApp) {
+                        TargetApp dragged = (TargetApp) state;
+                        moveAppToPosition(dragged, position);
+                    }
+                    return true;
+                case DragEvent.ACTION_DRAG_ENDED:
+                    targetView.setBackground(null);
+                    targetView.setAlpha(1.0f);
+                    dragDropBar.setVisibility(View.GONE);
+                    return true;
+            }
+            return false;
         });
 
         return cell;
     }
 
-    private void showQuickArrangeDialog(TargetApp app, int position) {
-        String[] options = new String[]{
-                app.pinned ? "Unpin" : "Pin to Top",
-                "Move Earlier",
-                "Move Later",
-                "Hide from Menu",
-                "App Info"
-        };
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(app.label)
-                .setItems(options, (d, which) -> {
-                    if (which == 0) {
-                        Set<String> pinned = prefs.getPinnedApps(isShareMode);
-                        if (app.pinned) pinned.remove(app.getKey());
-                        else pinned.add(app.getKey());
-                        prefs.setPinnedApps(isShareMode, pinned);
-                        loadTargetsAsync();
-                    } else if (which == 1 && position > 0) {
-                        swapAndSaveOrder(position, position - 1);
-                    } else if (which == 2 && position < currentTargets.size() - 1) {
-                        swapAndSaveOrder(position, position + 1);
-                    } else if (which == 3) {
-                        Set<String> hidden = prefs.getHiddenApps(isShareMode);
-                        hidden.add(app.getKey());
-                        prefs.setHiddenApps(isShareMode, hidden);
-                        Toast.makeText(this, "Hidden " + app.label, Toast.LENGTH_SHORT).show();
-                        loadTargetsAsync();
-                    } else if (which == 4) {
-                        Intent info = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.parse("package:" + app.packageName));
-                        info.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        startActivity(info);
-                        finishClean();
-                    }
-                })
-                .show();
-    }
+    private void moveAppToPosition(TargetApp dragged, int targetPos) {
+        int fromIdx = -1;
+        for (int i = 0; i < currentTargets.size(); i++) {
+            if (currentTargets.get(i).getKey().equals(dragged.getKey())) {
+                fromIdx = i;
+                break;
+            }
+        }
+        if (fromIdx < 0 || fromIdx == targetPos || targetPos < 0 || targetPos >= currentTargets.size()) {
+            return;
+        }
+        TargetApp item = currentTargets.remove(fromIdx);
+        currentTargets.add(targetPos, item);
 
-    private void swapAndSaveOrder(int from, int to) {
-        Collections.swap(currentTargets, from, to);
+        // If dropped into/out of pinned region, sync pinned state smoothly
         List<String> keys = new ArrayList<>();
-        for (TargetApp t : currentTargets) keys.add(t.getKey());
+        for (TargetApp t : currentTargets) {
+            keys.add(t.getKey());
+        }
         prefs.setAppOrder(isShareMode, keys);
         renderTargets();
     }

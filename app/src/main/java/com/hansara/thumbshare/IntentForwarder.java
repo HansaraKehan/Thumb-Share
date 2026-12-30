@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.net.Uri;
+import android.webkit.MimeTypeMap;
 import android.widget.Toast;
 
 import java.util.ArrayList;
@@ -25,14 +26,46 @@ public class IntentForwarder {
     public static boolean isShareIntent(Intent intent) {
         if (intent == null || intent.getAction() == null) return false;
         String action = intent.getAction();
-        return Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action);
+        return Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action) || Intent.ACTION_SENDTO.equals(action);
     }
 
-    public static String getOpenTypeKey(Intent intent) {
-        if (intent == null) return "view:*/*";
+    public static String resolveMimeType(Context ctx, Intent intent) {
+        if (intent == null) return null;
         String type = intent.getType();
-        if (type != null && !type.isEmpty()) {
-            return "mime:" + type.toLowerCase();
+        if (type != null && !type.isEmpty() && !"*/*".equals(type)) {
+            return type.toLowerCase();
+        }
+        Uri data = intent.getData();
+        if (data != null) {
+            try {
+                String crType = ctx.getContentResolver().getType(data);
+                if (crType != null && !crType.isEmpty() && !"*/*".equals(crType)) {
+                    return crType.toLowerCase();
+                }
+            } catch (Exception ignored) {}
+            String ext = MimeTypeMap.getFileExtensionFromUrl(data.toString());
+            if ((ext == null || ext.isEmpty()) && data.getLastPathSegment() != null) {
+                String seg = data.getLastPathSegment();
+                int dot = seg.lastIndexOf('.');
+                if (dot >= 0 && dot < seg.length() - 1) {
+                    ext = seg.substring(dot + 1);
+                }
+            }
+            if (ext != null && !ext.isEmpty()) {
+                String fromExt = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.toLowerCase());
+                if (fromExt != null && !fromExt.isEmpty()) {
+                    return fromExt.toLowerCase();
+                }
+            }
+        }
+        return type;
+    }
+
+    public static String getOpenTypeKey(Context ctx, Intent intent) {
+        if (intent == null) return "view:*/*";
+        String mime = resolveMimeType(ctx, intent);
+        if (mime != null && !mime.isEmpty()) {
+            return "mime:" + mime.toLowerCase();
         }
         Uri data = intent.getData();
         if (data != null && data.getScheme() != null) {
@@ -72,7 +105,7 @@ public class IntentForwarder {
 
     public static List<TargetApp> resolveTargets(Context ctx, Intent sourceIntent, boolean isShareMode, boolean includeHidden) {
         PackageManager pm = ctx.getPackageManager();
-        Intent queryIntent = buildQueryIntent(sourceIntent, isShareMode);
+        Intent queryIntent = buildQueryIntent(ctx, sourceIntent, isShareMode);
         List<ResolveInfo> resolved = pm.queryIntentActivities(queryIntent, PackageManager.MATCH_DEFAULT_ONLY);
         if (resolved == null || resolved.isEmpty()) {
             resolved = pm.queryIntentActivities(queryIntent, 0);
@@ -127,11 +160,20 @@ public class IntentForwarder {
         return list;
     }
 
-    private static Intent buildQueryIntent(Intent sourceIntent, boolean isShareMode) {
+    private static Intent buildQueryIntent(Context ctx, Intent sourceIntent, boolean isShareMode) {
         if (sourceIntent != null && sourceIntent.getAction() != null) {
             Intent q = new Intent(sourceIntent);
             q.setComponent(null);
             q.setPackage(null);
+            if (!isShareMode && Intent.ACTION_VIEW.equals(q.getAction())) {
+                Uri data = q.getData();
+                String mime = resolveMimeType(ctx, sourceIntent);
+                if (data != null && mime != null && !mime.isEmpty()) {
+                    q.setDataAndType(data, mime);
+                } else if (mime != null && !mime.isEmpty()) {
+                    q.setType(mime);
+                }
+            }
             return q;
         }
         if (isShareMode) {
@@ -139,7 +181,9 @@ public class IntentForwarder {
             q.setType("*/*");
             return q;
         } else {
-            return new Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"));
+            Intent q = new Intent(Intent.ACTION_VIEW);
+            q.setType("*/*");
+            return q;
         }
     }
 
@@ -151,6 +195,16 @@ public class IntentForwarder {
                     | Intent.FLAG_GRANT_READ_URI_PERMISSION
                     | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
 
+            if (Intent.ACTION_VIEW.equals(forward.getAction())) {
+                Uri data = forward.getData();
+                String mime = resolveMimeType(ctx, sourceIntent);
+                if (data != null && mime != null && !mime.isEmpty() && (forward.getType() == null || "*/*".equals(forward.getType()))) {
+                    forward.setDataAndType(data, mime);
+                }
+                if (forward.getClipData() == null && data != null && "content".equalsIgnoreCase(data.getScheme())) {
+                    forward.setClipData(ClipData.newRawUri(null, data));
+                }
+            }
             ClipData clip = sourceIntent.getClipData();
             if (clip != null) {
                 forward.setClipData(clip);
