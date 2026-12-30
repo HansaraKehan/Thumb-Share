@@ -1,0 +1,233 @@
+package com.hansara.thumbshare;
+
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.net.Uri;
+import android.widget.Toast;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+public class IntentForwarder {
+
+    public static final String PKG_WHATSAPP = "com.whatsapp";
+    public static final String PKG_WHATSAPP_BUSINESS = "com.whatsapp.w4b";
+
+    public static boolean isShareIntent(Intent intent) {
+        if (intent == null || intent.getAction() == null) return false;
+        String action = intent.getAction();
+        return Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action);
+    }
+
+    public static String getOpenTypeKey(Intent intent) {
+        if (intent == null) return "view:*/*";
+        String type = intent.getType();
+        if (type != null && !type.isEmpty()) {
+            return "mime:" + type.toLowerCase();
+        }
+        Uri data = intent.getData();
+        if (data != null && data.getScheme() != null) {
+            return "scheme:" + data.getScheme().toLowerCase();
+        }
+        return "view:*/*";
+    }
+
+    public static String describeIntent(Intent intent) {
+        if (intent == null) return "ThumbShare";
+        String action = intent.getAction();
+        if (Intent.ACTION_SEND.equals(action)) {
+            String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+            if (text != null && !text.trim().isEmpty()) {
+                String clean = text.trim().replace('\n', ' ');
+                return clean.length() > 48 ? clean.substring(0, 48) + "…" : clean;
+            }
+            String mime = intent.getType();
+            return "Share " + (mime != null ? mime : "item");
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            ArrayList<Uri> uris = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            int count = uris != null ? uris.size() : 0;
+            return "Share " + (count > 0 ? count + " items" : "multiple items");
+        } else if (Intent.ACTION_VIEW.equals(action)) {
+            Uri data = intent.getData();
+            if (data != null) {
+                String host = data.getHost();
+                if (host != null && !host.isEmpty()) return "Open " + host;
+                String seg = data.getLastPathSegment();
+                if (seg != null && !seg.isEmpty()) return "Open " + seg;
+            }
+            String mime = intent.getType();
+            return "Open " + (mime != null ? mime : "file");
+        }
+        return "ThumbShare";
+    }
+
+    public static List<TargetApp> resolveTargets(Context ctx, Intent sourceIntent, boolean isShareMode, boolean includeHidden) {
+        PackageManager pm = ctx.getPackageManager();
+        Intent queryIntent = buildQueryIntent(sourceIntent, isShareMode);
+        List<ResolveInfo> resolved = pm.queryIntentActivities(queryIntent, PackageManager.MATCH_DEFAULT_ONLY);
+        if (resolved == null || resolved.isEmpty()) {
+            resolved = pm.queryIntentActivities(queryIntent, 0);
+        }
+
+        String selfPkg = ctx.getPackageName();
+        Prefs prefs = new Prefs(ctx);
+        List<String> customOrder = prefs.getAppOrder(isShareMode);
+        Set<String> pinned = prefs.getPinnedApps(isShareMode);
+        Set<String> hidden = prefs.getHiddenApps(isShareMode);
+
+        Map<String, Integer> orderMap = new HashMap<>();
+        for (int i = 0; i < customOrder.size(); i++) {
+            orderMap.put(customOrder.get(i), i);
+        }
+
+        Map<String, TargetApp> dedup = new HashMap<>();
+        for (ResolveInfo ri : resolved) {
+            if (ri.activityInfo == null) continue;
+            if (selfPkg.equals(ri.activityInfo.packageName)) continue;
+            if (!ri.activityInfo.exported) continue;
+
+            String key = ri.activityInfo.packageName + "/" + ri.activityInfo.name;
+            if (dedup.containsKey(key)) continue;
+
+            boolean isHidden = hidden.contains(key);
+            if (isHidden && !includeHidden) continue;
+
+            CharSequence lbl = ri.loadLabel(pm);
+            String label = lbl != null ? lbl.toString() : ri.activityInfo.packageName;
+            TargetApp app = new TargetApp(
+                    ri.activityInfo.packageName,
+                    ri.activityInfo.name,
+                    label,
+                    ri.loadIcon(pm)
+            );
+            app.pinned = pinned.contains(key);
+            app.hidden = isHidden;
+            dedup.put(key, app);
+        }
+
+        List<TargetApp> list = new ArrayList<>(dedup.values());
+        Collections.sort(list, (a, b) -> {
+            if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+            Integer ia = orderMap.get(a.getKey());
+            Integer ib = orderMap.get(b.getKey());
+            if (ia != null && ib != null) return Integer.compare(ia, ib);
+            if (ia != null) return -1;
+            if (ib != null) return 1;
+            return a.label.compareToIgnoreCase(b.label);
+        });
+        return list;
+    }
+
+    private static Intent buildQueryIntent(Intent sourceIntent, boolean isShareMode) {
+        if (sourceIntent != null && sourceIntent.getAction() != null) {
+            Intent q = new Intent(sourceIntent);
+            q.setComponent(null);
+            q.setPackage(null);
+            return q;
+        }
+        if (isShareMode) {
+            Intent q = new Intent(Intent.ACTION_SEND);
+            q.setType("*/*");
+            return q;
+        } else {
+            return new Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"));
+        }
+    }
+
+    public static boolean launchTarget(Context ctx, Intent sourceIntent, String packageName, String activityName) {
+        try {
+            Intent forward = new Intent(sourceIntent);
+            forward.setComponent(new ComponentName(packageName, activityName));
+            forward.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+
+            ClipData clip = sourceIntent.getClipData();
+            if (clip != null) {
+                forward.setClipData(clip);
+            }
+            ctx.startActivity(forward);
+            return true;
+        } catch (Exception e) {
+            Toast.makeText(ctx, "Could not launch app: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            return false;
+        }
+    }
+
+    public static boolean shareToWhatsAppContact(Context ctx, Intent sourceIntent, WhatsAppContact contact, Prefs prefs) {
+        return shareToWhatsAppContact(ctx, sourceIntent, contact, prefs, contact.useBusiness);
+    }
+
+    public static boolean shareToWhatsAppContact(Context ctx, Intent sourceIntent, WhatsAppContact contact, Prefs prefs, boolean useBusinessOverride) {
+        String digits = contact.getCleanDigits();
+        if (digits.isEmpty()) {
+            Toast.makeText(ctx, "Invalid phone number for " + contact.name, Toast.LENGTH_SHORT).show();
+            return false;
+        }
+
+        String waPkg = useBusinessOverride ? PKG_WHATSAPP_BUSINESS : PKG_WHATSAPP;
+        String appName = useBusinessOverride ? "WhatsApp Business" : "WhatsApp";
+        String action = sourceIntent.getAction();
+        boolean hasStream = sourceIntent.hasExtra(Intent.EXTRA_STREAM) || sourceIntent.getClipData() != null;
+        String text = sourceIntent.getStringExtra(Intent.EXTRA_TEXT);
+        if (text == null && Intent.ACTION_VIEW.equals(action) && sourceIntent.getData() != null) {
+            text = sourceIntent.getData().toString();
+        }
+
+        // For pure text/URL shares, wa.me direct intent pinned strictly to waPkg opens the exact chat reliably
+        if (!hasStream && text != null && prefs.isWaTextUseLink()) {
+            try {
+                Uri uri = Uri.parse("https://api.whatsapp.com/send?phone=" + digits + "&text=" + Uri.encode(text));
+                Intent waLink = new Intent(Intent.ACTION_VIEW, uri);
+                waLink.setPackage(waPkg);
+                waLink.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(waLink);
+                prefs.incrementWhatsAppContactCount(contact.id);
+                return true;
+            } catch (ActivityNotFoundException ignored) {
+                // Fall through to JID method on the same waPkg
+            }
+        }
+
+        // For media/files or JID mode, pass WhatsApp's jid extra directly to the chosen package
+        try {
+            Intent waIntent = new Intent(Intent.ACTION_SEND_MULTIPLE.equals(action)
+                    ? Intent.ACTION_SEND_MULTIPLE : Intent.ACTION_SEND);
+            waIntent.setPackage(waPkg);
+            if (sourceIntent.getType() != null) {
+                waIntent.setType(sourceIntent.getType());
+            } else {
+                waIntent.setType("text/plain");
+            }
+            if (sourceIntent.getExtras() != null) {
+                waIntent.putExtras(sourceIntent.getExtras());
+            }
+            if (text != null && !waIntent.hasExtra(Intent.EXTRA_TEXT)) {
+                waIntent.putExtra(Intent.EXTRA_TEXT, text);
+            }
+            waIntent.putExtra("jid", contact.getJid());
+            if (sourceIntent.getClipData() != null) {
+                waIntent.setClipData(sourceIntent.getClipData());
+            }
+            waIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            ctx.startActivity(waIntent);
+            prefs.incrementWhatsAppContactCount(contact.id);
+            return true;
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(ctx, appName + " is not installed", Toast.LENGTH_SHORT).show();
+            return false;
+        } catch (Exception e) {
+            Toast.makeText(ctx, "Direct share failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            return false;
+        }
+    }
+}

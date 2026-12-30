@@ -1,0 +1,2 @@
+-dontwarn android.os.**
+-keepattributes *Annotation*

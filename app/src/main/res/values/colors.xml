@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_primary">#121212</color>
+    <color name="bg_surface">#1C1C1C</color>
+    <color name="bg_elevated">#262626</color>
+    <color name="border_subtle">#333333</color>
+    <color name="text_primary">#ECECEC</color>
+    <color name="text_secondary">#9E9E9E</color>
+    <color name="accent_default">#0D9488</color>
+    <color name="whatsapp_green">#25D366</color>
+    <color name="whatsapp_biz_amber">#F59E0B</color>
+    <color name="danger_red">#EF4444</color>
+</resources>

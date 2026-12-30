@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ThumbShare</string>
+    <string name="share_via_thumbshare">ThumbShare</string>
+    <string name="open_with_thumbshare">ThumbShare</string>
+    <string name="arrange_apps">Arrange &amp; Hide Apps</string>
+</resources>
