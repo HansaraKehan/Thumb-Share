@@ -2,6 +2,7 @@ package com.hansara.thumbshare;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -95,6 +96,34 @@ public class MainActivity extends Activity {
         i.setDataAndType(DummyFileProvider.uriFor(spec.fileName), spec.mime);
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         return i;
+    }
+
+    private boolean isOpenWithComponentEnabled() {
+        try {
+            ComponentName cn = new ComponentName(this, getPackageName() + ".OpenWithActivity");
+            int state = getPackageManager().getComponentEnabledSetting(cn);
+            if (state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED) return false;
+            if (state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) return true;
+        } catch (Exception ignored) {}
+        return prefs.isOpenWithEnabled();
+    }
+
+    private void setOpenWithComponentEnabled(boolean enabled) {
+        prefs.setOpenWithEnabled(enabled);
+        try {
+            ComponentName cn = new ComponentName(this, getPackageName() + ".OpenWithActivity");
+            getPackageManager().setComponentEnabledSetting(
+                    cn,
+                    enabled ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                            : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP
+            );
+            Toast.makeText(this,
+                    enabled ? "Open With menu enabled" : "Open With menu disabled (Share menu stays active)",
+                    Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not update Open With state: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
     }
 
     private ResolveInfo resolveDefaultViewer(FileTypeSpec spec) {
@@ -206,45 +235,71 @@ public class MainActivity extends Activity {
         setupCard.addView(appDefaultsBtn);
         root.addView(setupCard);
 
-        // Set as Open With Menu (Per File Type — how non-root Android assigns ACTION_VIEW defaults)
+        // Open With Menu card (with master Enable/Disable toggle + per-file-type chips)
+        boolean openWithEnabled = isOpenWithComponentEnabled();
         LinearLayout openSetupCard = UiHelper.makeCard(this);
-        openSetupCard.addView(UiHelper.makeSectionTitle(this, "Set as Open With Menu (Per File Type)", accent));
+
+        LinearLayout openHeader = new LinearLayout(this);
+        openHeader.setOrientation(LinearLayout.HORIZONTAL);
+        openHeader.setGravity(Gravity.CENTER_VERTICAL);
+        openHeader.setPadding(0, 0, 0, UiHelper.dp(this, 6));
+
+        TextView openTitle = new TextView(this);
+        openTitle.setText("OPEN WITH MENU");
+        openTitle.setTextColor(accent);
+        openTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        openTitle.setLetterSpacing(0.08f);
+        openTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        openHeader.addView(openTitle);
+
+        Switch openToggle = new Switch(this);
+        openToggle.setChecked(openWithEnabled);
+        openToggle.setOnCheckedChangeListener((btn, checked) -> {
+            setOpenWithComponentEnabled(checked);
+            buildUi();
+        });
+        openHeader.addView(openToggle);
+        openSetupCard.addView(openHeader);
 
         TextView openHint = new TextView(this);
-        openHint.setText("Android assigns 'Open With' per file type. Tap a type below to prompt 'ThumbShare → Always' (or clear the current default app first).");
+        openHint.setText(openWithEnabled
+                ? "Android assigns 'Open With' per file type. Tap a type below to prompt 'ThumbShare → Always' (or clear the current default app first)."
+                : "Open With is disabled. ThumbShare is hidden from Android 'Open with' dialogs while your Share menu remains active.");
         openHint.setTextColor(UiHelper.TEXT_SECONDARY);
         openHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        openHint.setPadding(0, 0, 0, UiHelper.dp(this, 10));
+        openHint.setPadding(0, 0, 0, openWithEnabled ? UiHelper.dp(this, 10) : 0);
         openSetupCard.addView(openHint);
 
-        LinearLayout currentRow = null;
-        for (int i = 0; i < OPEN_FILE_TYPES.length; i++) {
-            if (i % 3 == 0) {
-                currentRow = new LinearLayout(this);
-                currentRow.setOrientation(LinearLayout.HORIZONTAL);
-                LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                if (i > 0) rLp.topMargin = UiHelper.dp(this, 6);
-                currentRow.setLayoutParams(rLp);
-                openSetupCard.addView(currentRow);
-            }
-            final FileTypeSpec spec = OPEN_FILE_TYPES[i];
-            ResolveInfo ri = resolveDefaultViewer(spec);
-            boolean active = ri != null && ri.activityInfo != null
-                    && getPackageName().equals(ri.activityInfo.packageName);
+        if (openWithEnabled) {
+            LinearLayout currentRow = null;
+            for (int i = 0; i < OPEN_FILE_TYPES.length; i++) {
+                if (i % 3 == 0) {
+                    currentRow = new LinearLayout(this);
+                    currentRow.setOrientation(LinearLayout.HORIZONTAL);
+                    LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    if (i > 0) rLp.topMargin = UiHelper.dp(this, 6);
+                    currentRow.setLayoutParams(rLp);
+                    openSetupCard.addView(currentRow);
+                }
+                final FileTypeSpec spec = OPEN_FILE_TYPES[i];
+                ResolveInfo ri = resolveDefaultViewer(spec);
+                boolean active = ri != null && ri.activityInfo != null
+                        && getPackageName().equals(ri.activityInfo.packageName);
 
-            TextView chip = UiHelper.makeChipButton(
-                    this,
-                    active ? spec.label + " ✓" : spec.label,
-                    active ? UiHelper.WA_GREEN_BG : UiHelper.BG_ELEVATED,
-                    active ? UiHelper.WA_GREEN : UiHelper.TEXT_PRIMARY
-            );
-            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i % 3 != 0) cLp.leftMargin = UiHelper.dp(this, 6);
-            chip.setLayoutParams(cLp);
-            chip.setOnClickListener(v -> triggerOpenWithForType(spec));
-            currentRow.addView(chip);
+                TextView chip = UiHelper.makeChipButton(
+                        this,
+                        active ? spec.label + " ✓" : spec.label,
+                        active ? UiHelper.WA_GREEN_BG : UiHelper.BG_ELEVATED,
+                        active ? UiHelper.WA_GREEN : UiHelper.TEXT_PRIMARY
+                );
+                chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (i % 3 != 0) cLp.leftMargin = UiHelper.dp(this, 6);
+                chip.setLayoutParams(cLp);
+                chip.setOnClickListener(v -> triggerOpenWithForType(spec));
+                currentRow.addView(chip);
+            }
         }
         root.addView(openSetupCard);
 
@@ -284,7 +339,9 @@ public class MainActivity extends Activity {
         });
 
         testRow.addView(testShare);
-        testRow.addView(testOpen);
+        if (openWithEnabled) {
+            testRow.addView(testOpen);
+        }
         quickCard.addView(testRow);
 
         TextView arrangeBtn = UiHelper.makeChipButton(this, "Arrange, Pin & Hide App Icons", UiHelper.BG_ELEVATED, UiHelper.TEXT_PRIMARY);
@@ -304,7 +361,9 @@ public class MainActivity extends Activity {
             prefs.clearAllOpenDefaults();
             Toast.makeText(this, "Cleared all remembered Open With defaults", Toast.LENGTH_SHORT).show();
         });
-        quickCard.addView(clearDefaultsBtn);
+        if (openWithEnabled) {
+            quickCard.addView(clearDefaultsBtn);
+        }
         root.addView(quickCard);
 
         // WhatsApp & WhatsApp Business Auto-Sync Card (Zero manual contact selection)

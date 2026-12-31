@@ -116,6 +116,15 @@ public class Prefs {
         sp.edit().putBoolean("show_labels", show).apply();
     }
 
+    // Enable/disable Open With (ACTION_VIEW) component independently from Share
+    public boolean isOpenWithEnabled() {
+        return sp.getBoolean("open_with_enabled", true);
+    }
+
+    public void setOpenWithEnabled(boolean enabled) {
+        sp.edit().putBoolean("open_with_enabled", enabled).apply();
+    }
+
     // WhatsApp & WA Business bar position: 1=Top (above 3-row menu, default), 0=Bottom
     public int getWaBarPosition() {
         return sp.getInt("wa_bar_pos_v2", WA_POS_TOP);

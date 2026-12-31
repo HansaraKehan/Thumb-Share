@@ -122,6 +122,15 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
 
+        </activity>
+
+        <!-- Toggleable Open With alias (can be disabled independently without affecting Share) -->
+        <activity-alias
+            android:name=".OpenWithActivity"
+            android:enabled="true"
+            android:exported="true"
+            android:label="@string/open_with_thumbshare"
+            android:targetActivity=".ChooserActivity">
             <!-- Open With: Dedicated per-type filters (content://, file://, and schemeless) -->
             <intent-filter android:label="@string/open_with_thumbshare">
                 <action android:name="android.intent.action.VIEW" />
@@ -194,7 +203,7 @@
                 <data android:scheme="file" />
                 <data android:mimeType="*/*" />
             </intent-filter>
-        </activity>
+        </activity-alias>
 
         <service
             android:name=".WaNotificationListener"
