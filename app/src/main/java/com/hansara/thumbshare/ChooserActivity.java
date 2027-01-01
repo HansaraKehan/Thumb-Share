@@ -203,7 +203,9 @@ public class ChooserActivity extends Activity {
         }
 
         // Unwrap android.intent.action.CHOOSER (used by Android apps calling Intent.createChooser)
+        Intent originalChooserIntent = null;
         if (Intent.ACTION_CHOOSER.equals(incomingIntent.getAction())) {
+            originalChooserIntent = incomingIntent;
             Intent inner = incomingIntent.getParcelableExtra(Intent.EXTRA_INTENT);
             if (inner == null) {
                 finishClean();
@@ -220,6 +222,13 @@ public class ChooserActivity extends Activity {
 
         isShareMode = IntentForwarder.isShareIntent(incomingIntent);
         boolean forceChooser = incomingIntent.getBooleanExtra("thumbshare_force_chooser", false);
+
+        // If Open With is disabled, hand non-share intents straight to the native Android/MIUI system Open With menu
+        if (!isShareMode && !forceChooser && !prefs.isOpenWithEnabled()) {
+            IntentForwarder.forwardToSystemChooser(this, incomingIntent, originalChooserIntent);
+            finishClean();
+            return;
+        }
 
         // If launched from MainActivity's Open With setup probe (user picked ThumbShare -> Always), confirm & return cleanly
         if (!isShareMode && !forceChooser

@@ -100,7 +100,7 @@ public class MainActivity extends Activity {
 
     private boolean isOpenWithComponentEnabled() {
         try {
-            ComponentName cn = new ComponentName(this, getPackageName() + ".OpenWithActivity");
+            ComponentName cn = new ComponentName(this, OpenWithActivity.class);
             int state = getPackageManager().getComponentEnabledSetting(cn);
             if (state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED) return false;
             if (state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) return true;
@@ -111,7 +111,7 @@ public class MainActivity extends Activity {
     private void setOpenWithComponentEnabled(boolean enabled) {
         prefs.setOpenWithEnabled(enabled);
         try {
-            ComponentName cn = new ComponentName(this, getPackageName() + ".OpenWithActivity");
+            ComponentName cn = new ComponentName(this, OpenWithActivity.class);
             getPackageManager().setComponentEnabledSetting(
                     cn,
                     enabled ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED

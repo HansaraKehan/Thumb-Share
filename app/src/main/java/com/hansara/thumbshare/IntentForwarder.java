@@ -384,6 +384,73 @@ public class IntentForwarder {
         }
     }
 
+    /**
+     * Hands off a non-share (Open With / ACTION_VIEW) intent directly to the native
+     * Android/MIUI system Chooser or Resolver so disabling ThumbShare's Open With menu
+     * always restores the normal system Open With dialog without looping back into ThumbShare.
+     */
+    public static boolean forwardToSystemChooser(Context ctx, Intent innerIntent, Intent originalChooserIntent) {
+        if (innerIntent == null && originalChooserIntent == null) return false;
+        PackageManager pm = ctx.getPackageManager();
+        String selfPkg = ctx.getPackageName();
+
+        // Find the native system ACTION_CHOOSER activity (excluding ThumbShare)
+        ComponentName systemChooserComp = null;
+        Intent probe = new Intent(Intent.ACTION_CHOOSER);
+        List<ResolveInfo> choosers = pm.queryIntentActivities(probe, 0);
+        if (choosers != null) {
+            for (ResolveInfo ri : choosers) {
+                if (ri.activityInfo == null) continue;
+                String pkg = ri.activityInfo.packageName;
+                if (selfPkg.equals(pkg)) continue;
+                ComponentName cn = new ComponentName(pkg, ri.activityInfo.name);
+                if ("android".equals(pkg) || pkg.contains("resolver") || pkg.contains("miui")) {
+                    systemChooserComp = cn;
+                    break;
+                }
+                if (systemChooserComp == null) {
+                    systemChooserComp = cn;
+                }
+            }
+        }
+
+        if (systemChooserComp != null) {
+            Intent sysChooser;
+            if (originalChooserIntent != null && Intent.ACTION_CHOOSER.equals(originalChooserIntent.getAction())) {
+                sysChooser = new Intent(originalChooserIntent);
+            } else {
+                Intent cleanInner = new Intent(innerIntent);
+                cleanInner.setComponent(null);
+                sysChooser = Intent.createChooser(cleanInner, null);
+            }
+            sysChooser.setComponent(systemChooserComp);
+            int flags = Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            if (originalChooserIntent != null && (originalChooserIntent.getFlags() & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0) {
+                flags |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+            }
+            sysChooser.addFlags(flags);
+            if (innerIntent != null) {
+                if (sysChooser.getClipData() == null && innerIntent.getClipData() != null) {
+                    sysChooser.setClipData(innerIntent.getClipData());
+                } else if (sysChooser.getClipData() == null && innerIntent.getData() != null
+                        && "content".equalsIgnoreCase(innerIntent.getData().getScheme())) {
+                    sysChooser.setClipData(ClipData.newRawUri(null, innerIntent.getData()));
+                }
+            }
+            return startWithUriPermissionFallback(ctx, sysChooser, "System Open With");
+        }
+
+        // Fallback: fire the inner ACTION_VIEW intent directly (OpenWithActivity is disabled, so Android's Resolver handles it)
+        if (innerIntent != null) {
+            Intent direct = new Intent(innerIntent);
+            direct.setComponent(null);
+            direct.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            sanitizeAndAttachStreamUris(ctx, direct, innerIntent);
+            return startWithUriPermissionFallback(ctx, direct, "System Open With");
+        }
+        return false;
+    }
+
     public static boolean launchTarget(Context ctx, Intent sourceIntent, String packageName, String activityName) {
         Intent forward = new Intent(sourceIntent);
         forward.setComponent(new ComponentName(packageName, activityName));

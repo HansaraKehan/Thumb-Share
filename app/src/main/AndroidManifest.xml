@@ -124,13 +124,16 @@
 
         </activity>
 
-        <!-- Toggleable Open With alias (can be disabled independently without affecting Share) -->
-        <activity-alias
+        <!-- Standalone toggleable Open With activity (disabling never touches ChooserActivity/Share defaults) -->
+        <activity
             android:name=".OpenWithActivity"
             android:enabled="true"
+            android:excludeFromRecents="true"
             android:exported="true"
+            android:grantUriPermissions="true"
             android:label="@string/open_with_thumbshare"
-            android:targetActivity=".ChooserActivity">
+            android:noHistory="true"
+            android:theme="@style/Theme.ThumbShare.Sheet">
             <!-- Open With: Dedicated per-type filters (content://, file://, and schemeless) -->
             <intent-filter android:label="@string/open_with_thumbshare">
                 <action android:name="android.intent.action.VIEW" />
@@ -203,7 +206,7 @@
                 <data android:scheme="file" />
                 <data android:mimeType="*/*" />
             </intent-filter>
-        </activity-alias>
+        </activity>
 
         <service
             android:name=".WaNotificationListener"
